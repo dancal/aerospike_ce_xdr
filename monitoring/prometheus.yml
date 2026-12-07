@@ -1,0 +1,26 @@
+# Example Prometheus configuration for aerospike-ce-xdr.
+# Every daemon serves http://<node>:9146/metrics (metrics-listen). List every
+# node of every DC - e.g. 6 nodes per DC => 12 targets.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: aerospike-ce-xdr
+    static_configs:
+      - targets:
+          - dc1-node1:9146
+          - dc1-node2:9146
+          - dc1-node3:9146
+          - dc2-node1:9146
+          - dc2-node2:9146
+          - dc2-node3:9146
+    # Or: file_sd_configs: [{ files: [/etc/prometheus/ce-xdr-targets.json] }]
+
+  # Aerospike server metrics (memory, tombstones, stop-writes, ...) come from
+  # the official aerospike-prometheus-exporter (works with CE, default :9145):
+  # - job_name: aerospike
+  #   static_configs: [{ targets: [dc1-node1:9145, ...] }]

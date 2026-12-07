@@ -1,0 +1,93 @@
+# Prometheus alerting rules for aerospike-ce-xdr (one daemon per Aerospike node).
+# Metrics carry labels dc, namespace, node (and peer for per-remote-DC series).
+groups:
+  - name: aerospike-ce-xdr
+    rules:
+      - alert: CeXdrDaemonDown
+        expr: up{job="aerospike-ce-xdr"} == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "aerospike-ce-xdr on {{ $labels.instance }} is down"
+          description: "Changes mastered by this node are not shipped and the cluster's safe point (tombstone collection) is frozen until it is back."
+
+      - alert: CeXdrPeerDisconnected
+        expr: aerospike_ce_xdr_peer_connected == 0
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }} cannot reach DC {{ $labels.peer }}"
+
+      - alert: CeXdrLagHigh
+        expr: aerospike_ce_xdr_peer_lag_seconds > 60
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Replication {{ $labels.dc }} -> {{ $labels.peer }} lags {{ $value | humanizeDuration }} on node {{ $labels.node }}"
+
+      - alert: CeXdrLagCritical
+        expr: aerospike_ce_xdr_peer_lag_seconds > 900
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Replication {{ $labels.dc }} -> {{ $labels.peer }} lags {{ $value | humanizeDuration }} on node {{ $labels.node }}"
+          description: "Tombstones are retained meanwhile - watch memory (stop-writes)."
+
+      - alert: CeXdrNodeNotReporting
+        # A cluster node without a running daemon publishes no progress: its
+        # changes are not shipped and tombstones are retained cluster-wide.
+        expr: |
+          aerospike_ce_xdr_peer_nodes_reporting
+            < on(dc, namespace, node) group_left aerospike_ce_xdr_cluster_size
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.dc }}: only {{ $value }} cluster nodes publish aerospike-ce-xdr progress"
+
+      - alert: CeXdrSafePointStuck
+        expr: aerospike_ce_xdr_safe_lut_lag_seconds > 3600
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }}: tombstones not collected for {{ $value | humanizeDuration }}"
+          description: "Some node or peer DC is behind / down. Deleted records keep using memory until it catches up."
+
+      - alert: CeXdrHandoffStuck
+        expr: aerospike_ce_xdr_peer_handoff_pending_partitions > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }}: {{ $value }} taken-over partitions not shipped to {{ $labels.peer }}"
+
+      - alert: CeXdrRecordsRejected
+        expr: increase(aerospike_ce_xdr_peer_rejected_total[10m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "DC {{ $labels.peer }} rejected {{ $value }} records from {{ $labels.dc }} (see the peer daemon log)"
+
+      - alert: CeXdrShipErrors
+        expr: rate(aerospike_ce_xdr_peer_errors_total[5m]) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }} -> {{ $labels.peer }}: repeated link / shipping failures"
+
+      - alert: CeXdrInboundRetries
+        expr: rate(aerospike_ce_xdr_inbound_records_total{result="retry"}[5m]) > 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }} cannot apply incoming records (local node busy / unavailable)"
+
+      - alert: CeXdrFullResync
+        expr: aerospike_ce_xdr_peer_full_resync == 1
+        labels: { severity: info }
+        annotations:
+          summary: "{{ $labels.dc }} is re-shipping everything to {{ $labels.peer }} (the peer cluster lost its data)"
+
+      - alert: CeXdrPaused
+        expr: aerospike_ce_xdr_paused == 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Shipping is paused on {{ $labels.dc }} node {{ $labels.node }}"

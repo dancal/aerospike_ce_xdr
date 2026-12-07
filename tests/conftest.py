@@ -2,6 +2,8 @@
 
 Topology (docker-compose.yml): server-dc1 (src-id 1) <-> server-dc2
 (src-id 2), each with an aerospike-ce-xdr sidecar listening on <node>:3100.
+With CLUSTER_NODES=N (docker-compose.cluster.yml) each DC is an N-node
+cluster server-dcX-n1..nN with a sidecar per node.
 """
 
 import json
@@ -19,6 +21,17 @@ DC1 = os.environ.get("DC1_HOST", "server-dc1")
 DC2 = os.environ.get("DC2_HOST", "server-dc2")
 DAEMON_PORT = 3100
 PREFIX = os.environ.get("COMPOSE_PREFIX", "aerospike-ce-xdr")
+CLUSTER_NODES = int(os.environ.get("CLUSTER_NODES", "0"))
+
+
+def daemon_hosts(dc):
+    """Every aerospike-ce-xdr of a DC ("dc1" / "dc2")."""
+    if CLUSTER_NODES:
+        return [f"server-{dc}-n{i}" for i in range(1, CLUSTER_NODES + 1)]
+    return [DC1 if dc == "dc1" else DC2]
+
+
+ALL_DAEMONS = daemon_hosts("dc1") + daemon_hosts("dc2")
 
 F_STATS, F_STATS_REPLY, F_PAUSE, F_PAUSE_ACK = 7, 8, 9, 10
 
@@ -121,7 +134,7 @@ def c2():
 @pytest.fixture(scope="session", autouse=True)
 def daemons_ready():
     def ready():
-        for h in (DC1, DC2):
+        for h in ALL_DAEMONS:
             st = daemon_stats(h)
             if not all(p["connected"] and not p["recovering"] for p in st["peers"]):
                 return False
@@ -140,11 +153,11 @@ def set_name(request):
 @pytest.fixture
 def paused():
     """Pause both directions (simulated WAN partition); always resume."""
-    def pause(on=True, hosts=(DC1, DC2)):
+    def pause(on=True, hosts=tuple(ALL_DAEMONS)):
         for h in hosts:
             daemon_pause(h, on)
     yield pause
-    for h in (DC1, DC2):
+    for h in ALL_DAEMONS:
         daemon_pause(h, False)
 
 

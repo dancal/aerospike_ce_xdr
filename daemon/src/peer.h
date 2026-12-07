@@ -2,16 +2,18 @@
 //
 // Frame: u32le length (type + payload), u8 type, payload. All integers LE.
 //
-//   HELLO      u8 version, u8 src-id, str16 dc-name, str16 namespace
-//   HELLO_ACK  u8 src-id, str16 dc-name, u64 server-epoch
+//   HELLO      u8 version, u8 src-id, str16 dc-name, str16 namespace, u64 node-id
+//   HELLO_ACK  u8 src-id, str16 dc-name, u64 cluster-epoch, u64 node-id
 //   BATCH      u64 batch-id, u32 n, n x record
 //   BATCH_ACK  u64 batch-id, u32 applied, u32 lost, u32 skipped, u32 failed
-//   HEARTBEAT  u64 lst (everything the sender stamped below it is applied here)
-//   HB_ACK     u64 server-epoch
+//   HEARTBEAT  u64 lst of the sending node, u64 cluster lst (every change the
+//              sending *cluster* stamped below it is applied here; 0 unknown)
+//   HB_ACK     u64 cluster-epoch (changes only if the whole cluster lost data)
 //   STATS      (empty)                       -> STATS_REPLY str32 json
 //   PAUSE      u8 on (test/ops hook: stop/start shipping) -> PAUSE_ACK
 //
-//   record:    digest[20], u8 flags, u32 void-time, str8 set, str32 key,
+//   record:    digest[20], u8 flags, u32 void-time, u64 record-lut, str8 set,
+//              str32 key,
 //              u16 n-bins, n x (str8 name, u64 lut, u8 src, u8 tomb,
 //              u8 particle-type, str32 value)
 #pragma once
@@ -24,7 +26,7 @@
 
 namespace cexdr {
 
-constexpr uint8_t PEER_PROTO_VERSION = 1;
+constexpr uint8_t PEER_PROTO_VERSION = 2;
 
 enum FrameType : uint8_t {
 	F_HELLO = 1,

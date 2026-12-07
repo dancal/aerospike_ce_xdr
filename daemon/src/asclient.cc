@@ -296,13 +296,19 @@ LocalClient::read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>&
 
 bool
 LocalClient::scan(uint32_t pid_begin, uint32_t pid_end, uint64_t since_lut,
-		std::vector<ScanPart>& out)
+		bool masters_only, std::vector<ScanPart>& out, const Digest* resume)
 {
 	Writer a;
 
 	a.u32le(pid_begin);
 	a.u32le(pid_end);
 	a.u64le(since_lut);
+	a.u8(masters_only ? 1 : 0);
+
+	if (resume != nullptr) {
+		a.u8(1);
+		a.bytes(resume->data(), resume->size());
+	}
 
 	std::string resp;
 
@@ -336,6 +342,42 @@ LocalClient::scan(uint32_t pid_begin, uint32_t pid_end, uint64_t since_lut,
 	}
 
 	return r.ok();
+}
+
+bool
+LocalClient::cluster(ClusterView& cv)
+{
+	std::string resp;
+
+	if (! control(XDR_CMD_CLUSTER, "", resp)) {
+		return false;
+	}
+
+	Reader r(resp);
+
+	r.u8();
+	cv.key = r.u64le();
+	cv.self = r.u64le();
+	cv.at_rest = r.u8() != 0;
+	cv.n_masters = r.u32le();
+
+	uint32_t n = r.u32le();
+
+	cv.nodes.clear();
+
+	for (uint32_t i = 0; i < n && r.ok(); i++) {
+		cv.nodes.push_back(r.u64le());
+	}
+
+	std::string bm = r.bytes(N_PARTITIONS / 8);
+
+	cv.masters.assign(N_PARTITIONS, false);
+
+	for (uint32_t pid = 0; pid < N_PARTITIONS && r.ok(); pid++) {
+		cv.masters[pid] = ((uint8_t)bm[pid >> 3] >> (pid & 7)) & 1;
+	}
+
+	return r.ok() && cv.self != 0;
 }
 
 bool
@@ -426,8 +468,8 @@ LocalClient::xdr_write(const RecMeta& rec)
 }
 
 int
-LocalClient::put_ints(const Digest& d,
-		const std::vector<std::pair<std::string, int64_t>>& bins)
+LocalClient::put_ints(const Digest& d, const IntBins& bins, bool create_only,
+		const std::vector<std::string>& remove)
 {
 	std::vector<std::string> ops;
 
@@ -437,7 +479,12 @@ LocalClient::put_ints(const Digest& d,
 		ops.push_back(build_op(OP_WRITE, PARTICLE_INTEGER, b.first, v.b, false, 0));
 	}
 
-	std::string body = build_as_msg(0, INFO2_WRITE, 0, 0,
+	for (const auto& name : remove) {
+		ops.push_back(build_op(OP_WRITE, PARTICLE_NULL, name, "", false, 0));
+	}
+
+	std::string body = build_as_msg(0, INFO2_WRITE | (create_only ? INFO2_CREATE_ONLY : 0),
+			0, 0,
 			{ { FIELD_NAMESPACE, ns_ }, { FIELD_SET, META_SET },
 			  { FIELD_DIGEST, std::string((const char*)d.data(), d.size()) } },
 			ops);
@@ -458,37 +505,81 @@ LocalClient::put_ints(const Digest& d,
 }
 
 bool
-LocalClient::get_ints(const Digest& d,
-		std::vector<std::pair<std::string, int64_t>>& bins, bool& found)
+LocalClient::get_ints(const Digest& d, IntBins& bins, bool& found)
 {
-	std::vector<RecMeta> out;
+	std::string body = build_as_msg(INFO1_READ | INFO1_GET_ALL, 0, 0, 0,
+			{ { FIELD_NAMESPACE, ns_ }, { FIELD_SET, META_SET },
+			  { FIELD_DIGEST, std::string((const char*)d.data(), d.size()) } },
+			{});
 
-	if (! read_meta({ d }, out) || out.size() != 1) {
+	uint8_t rtype = 0;
+	std::string resp;
+
+	bins.clear();
+	found = false;
+
+	if (! roundtrip(PROTO_TYPE_AS_MSG, body, rtype, resp)) {
 		return false;
 	}
 
-	found = out[0].found == 1 && ! out[0].cemetery();
-	bins.clear();
+	if (rtype != PROTO_TYPE_AS_MSG || resp.size() < 22) {
+		close_fd(fd_);
+		return false;
+	}
 
-	if (! found) {
+	uint8_t rc = (uint8_t)resp[5];
+
+	if (rc == AS_ERR_NOT_FOUND) {
 		return true;
 	}
 
-	for (const auto& b : out[0].bins) {
-		if (b.tomb || b.ptype != PARTICLE_INTEGER || b.value.size() != 8) {
+	if (rc != AS_OK) {
+		return false;
+	}
+
+	Reader r((const uint8_t*)resp.data() + 18, resp.size() - 18);
+	uint16_t n_fields = (uint16_t)((r.u8() << 8) | r.u8());
+	uint16_t n_ops = (uint16_t)((r.u8() << 8) | r.u8());
+
+	for (uint16_t i = 0; i < n_fields && r.ok(); i++) {
+		uint32_t sz = r.u32be();
+		r.bytes(sz);
+	}
+
+	for (uint16_t i = 0; i < n_ops && r.ok(); i++) {
+		uint32_t op_sz = r.u32be();
+		std::string op = r.bytes(op_sz);
+
+		if (! r.ok() || op.size() < 4) {
+			return false;
+		}
+
+		uint8_t ptype = (uint8_t)op[1];
+		uint8_t name_sz = (uint8_t)op[3];
+
+		if (4u + name_sz > op.size()) {
+			return false;
+		}
+
+		std::string name = op.substr(4, name_sz);
+		std::string value = op.substr(4 + name_sz);
+
+		if (ptype != PARTICLE_INTEGER || value.size() != 8) {
 			continue;
 		}
 
 		uint64_t v = 0;
 
-		for (char c : b.value) {
-			v = (v << 8) | (uint8_t)c;
+		for (char ch : value) {
+			v = (v << 8) | (uint8_t)ch;
 		}
 
-		bins.emplace_back(b.name, (int64_t)v);
+		bins.emplace_back(name, (int64_t)v);
 	}
 
-	return true;
+	found = true;
+
+	return r.ok();
 }
 
 } // namespace cexdr

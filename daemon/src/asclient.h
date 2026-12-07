@@ -1,8 +1,9 @@
 // aerospike-ce-xdr - minimal client for the local (patched CE) Aerospike node:
 //  - type-5 XDR control commands (PULL / READ_META / SCAN / SET_SAFE_LUT /
-//    STATUS), loopback only,
+//    STATUS / CLUSTER), loopback only,
 //  - XDR writes (as_msg with INFO1_XDR and per-op LUT stamps),
-//  - plain local writes for checkpoints.
+//  - plain reads / writes of integer bins for the shared metadata records in
+//    the _ce_xdr set (the node proxies them to the partition's master).
 #pragma once
 
 #include <cstdint>
@@ -19,6 +20,7 @@ constexpr uint8_t XDR_CMD_READ_META = 2;
 constexpr uint8_t XDR_CMD_SCAN = 3;
 constexpr uint8_t XDR_CMD_SET_SAFE_LUT = 4;
 constexpr uint8_t XDR_CMD_STATUS = 5;
+constexpr uint8_t XDR_CMD_CLUSTER = 6;
 
 constexpr uint8_t FIELD_NAMESPACE = 0;
 constexpr uint8_t FIELD_SET = 1;
@@ -34,6 +36,7 @@ constexpr uint8_t INFO1_READ = 1 << 0;
 constexpr uint8_t INFO1_GET_ALL = 1 << 1;
 constexpr uint8_t INFO1_XDR = 1 << 4;
 constexpr uint8_t INFO2_WRITE = 1 << 0;
+constexpr uint8_t INFO2_CREATE_ONLY = 1 << 5;
 
 constexpr uint8_t OP_WRITE = 2;
 constexpr uint8_t PARTICLE_NULL = 0;
@@ -43,6 +46,7 @@ constexpr uint32_t TTL_DONT_UPDATE = 0xFFFFFFFE;
 
 constexpr int AS_OK = 0;
 constexpr int AS_ERR_NOT_FOUND = 2;
+constexpr int AS_ERR_RECORD_EXISTS = 5;
 constexpr int AS_ERR_TIMEOUT = 9;
 constexpr int AS_ERR_KEY_BUSY = 14;
 constexpr int AS_ERR_DEVICE_OVERLOAD = 18;
@@ -108,6 +112,30 @@ struct Status {
 	uint64_t n_objects = 0; // live + tombstone records in the namespace
 };
 
+constexpr uint32_t N_PARTITIONS = 4096;
+
+inline uint32_t
+partition_id(const Digest& d)
+{
+	return ((uint32_t)d[0] | ((uint32_t)d[1] << 8)) & (N_PARTITIONS - 1);
+}
+
+struct ClusterView {
+	uint64_t key = 0;
+	uint64_t self = 0;
+	bool at_rest = false;
+	uint32_t n_masters = 0;
+	std::vector<uint64_t> nodes; // succession list
+	std::vector<bool> masters;   // [pid] - this node is the acting master
+
+	bool has(uint64_t node) const {
+		for (auto n : nodes) { if (n == node) { return true; } }
+		return false;
+	}
+};
+
+using IntBins = std::vector<std::pair<std::string, int64_t>>;
+
 struct RingEntry {
 	Digest digest;
 	uint64_t lut;
@@ -141,18 +169,23 @@ public:
 	bool status(Status& st);
 	bool pull(uint64_t from_seq, uint32_t max, PullResult& out);
 	bool read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>& out);
+	// resume (single partition only): continue after this digest.
 	bool scan(uint32_t pid_begin, uint32_t pid_end, uint64_t since_lut,
-			std::vector<ScanPart>& out);
+			bool masters_only, std::vector<ScanPart>& out,
+			const Digest* resume = nullptr);
+	bool cluster(ClusterView& cv);
 	bool set_safe_lut(uint64_t safe, uint64_t& now_safe);
 
 	// Apply a shipped record - returns server result code or ERR_NET.
 	int xdr_write(const RecMeta& rec);
 
-	// Local plain write of integer bins (checkpoints in the _ce_xdr set).
-	int put_ints(const Digest& d, const std::vector<std::pair<std::string, int64_t>>& bins);
-	// Reads integer bins via READ_META. Returns false on transport error.
-	bool get_ints(const Digest& d, std::vector<std::pair<std::string, int64_t>>& bins,
-			bool& found);
+	// Plain write of integer bins to a _ce_xdr record (other bins are kept).
+	// Value nullopt-like: names in 'remove' are deleted. Returns result code.
+	int put_ints(const Digest& d, const IntBins& bins, bool create_only = false,
+			const std::vector<std::string>& remove = {});
+	// Plain read of a _ce_xdr record's integer bins (cluster-wide - proxied).
+	// Returns false on transport / server error; found false if no record.
+	bool get_ints(const Digest& d, IntBins& bins, bool& found);
 
 	const std::string& ns() const { return ns_; }
 

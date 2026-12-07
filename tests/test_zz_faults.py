@@ -8,6 +8,11 @@ import time
 from conftest import (NS, DC1, DC2, PREFIX, connect, daemon_stats, dump_set,
                       get_bins, wait_until)
 
+import pytest as _pytest  # noqa: E402
+from conftest import CLUSTER_NODES as _CN  # noqa: E402
+
+pytestmark = _pytest.mark.skipif(_CN > 0, reason="single-node bed (see test_cluster.py)")
+
 
 def _daemon(docker_client, dc):
     return docker_client.containers.get(f"{PREFIX}-daemon-{dc}")

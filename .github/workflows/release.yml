@@ -1,0 +1,71 @@
+# Build the patched server + daemon packages and publish them as a GitHub
+# Release.
+#
+#   git tag v$(cat VERSION) && git push origin v$(cat VERSION)   -> release
+#   Actions > release > Run workflow                             -> packages as artifacts only
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          v=$(tr -d '[:space:]' < VERSION)
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v$v" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match VERSION ($v)"; exit 1
+          fi
+
+  packages:
+    needs: version
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [ubuntu22.04, ubuntu24.04, debian12, el9]
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: OUT_DIR=$PWD/dist packaging/build_packages.sh ${{ matrix.distro }}
+      - name: smoke test (install into a clean container)
+        run: OUT_DIR=$PWD/dist packaging/smoke_test.sh ${{ matrix.distro }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.distro }}
+          path: |
+            dist/*.deb
+            dist/*.rpm
+          if-no-files-found: error
+
+  release:
+    needs: [version, packages]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && sha256sum -- *.deb *.rpm > SHA256SUMS && cd ..
+          packaging/release_notes.sh > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "aerospike-ce-xdr ${{ needs.version.outputs.version }}" \
+            --notes-file notes.md --verify-tag

@@ -13,6 +13,11 @@ import pytest
 from conftest import NS, DC1, DC2, daemon_stats, dump_set, wait_until
 from netfault import NetFault
 
+import pytest as _pytest  # noqa: E402
+from conftest import CLUSTER_NODES as _CN  # noqa: E402
+
+pytestmark = _pytest.mark.skipif(_CN > 0, reason="single-node bed (see test_cluster.py)")
+
 OUTAGE_S = 75
 
 

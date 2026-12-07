@@ -3,6 +3,8 @@ temps/
 # build outputs
 docker/build/
 daemon/build/
+# release packages (packaging/build_packages.sh)
+dist/
 logs/
 # generated test / perf results
 perf_results/

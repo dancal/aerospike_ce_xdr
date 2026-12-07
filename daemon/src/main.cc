@@ -3,6 +3,7 @@
 //   aerospike-ce-xdr --config <file>                 run the daemon
 //   aerospike-ce-xdr --stats <host:port>             print a daemon's stats (JSON)
 //   aerospike-ce-xdr --pause <host:port> on|off      stop / resume a daemon's shipping
+//   aerospike-ce-xdr --version                       print the version
 
 #include <csignal>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include "daemon.h"
 #include "peer.h"
 #include "util.h"
+#include "version.h"
 
 using namespace cexdr;
 
@@ -69,12 +71,19 @@ usage()
 	fprintf(stderr,
 			"usage: aerospike-ce-xdr --config <file>\n"
 			"       aerospike-ce-xdr --stats <host:port>\n"
-			"       aerospike-ce-xdr --pause <host:port> on|off\n");
+			"       aerospike-ce-xdr --pause <host:port> on|off\n"
+			"       aerospike-ce-xdr --version\n");
 }
 
 int
 main(int argc, char** argv)
 {
+	if (argc == 2 && (strcmp(argv[1], "--version") == 0 ||
+			strcmp(argv[1], "-V") == 0)) {
+		printf("aerospike-ce-xdr %s\n", CE_XDR_VERSION);
+		return 0;
+	}
+
 	if (argc == 3 && strcmp(argv[1], "--stats") == 0) {
 		return admin(argv[2], F_STATS, "");
 	}

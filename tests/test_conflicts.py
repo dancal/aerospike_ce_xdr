@@ -9,7 +9,7 @@ import time
 
 import aerospike
 
-from conftest import NS, get_bins, wait_until
+from conftest import daemon_hosts, NS, get_bins, wait_until
 
 GAP = 0.05  # seconds between "concurrent" writes, so stamps are ordered
 
@@ -99,13 +99,13 @@ def test_update_then_newer_delete_wins(c1, c2, set_name, paused):
 def test_no_resurrection_by_stale_write(c1, c2, set_name, paused):
     k = (NS, set_name, "no-resurrect")
     seed(c1, c2, k, {"a": 1})
-    paused(True, hosts=("server-dc2",))  # only dc2 -> dc1 is cut
+    paused(True, hosts=daemon_hosts("dc2"))  # only dc2 -> dc1 is cut
     c2.put(k, {"a": 2, "z": 9})  # stale: written before the delete below
     time.sleep(GAP)
     c1.remove(k)
     time.sleep(1.0)
     assert get_bins(c2, k) is None  # delete reached dc2 (newer than its write)
-    paused(False, hosts=("server-dc2",))
+    paused(False, hosts=daemon_hosts("dc2"))
     time.sleep(2.0)
     converge(c1, c2, k, None)
 

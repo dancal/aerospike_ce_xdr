@@ -1,0 +1,152 @@
+# aerospike-ce-xdr cluster test bed: two 3-node CE clusters (DC1, DC2, RF 2)
+# with one aerospike-ce-xdr sidecar per node. Nothing is published on host ports.
+#   docker compose -f docker-compose.cluster.yml up -d --wait
+#   docker compose -f docker-compose.cluster.yml --profile test run --rm tests
+name: aerospike-ce-xdr-cluster
+
+x-server: &server
+  image: aerospike-ce-xdr-server:latest
+  restart: "no"
+  environment:
+    CE_XDR_RING_ENTRIES: "${CE_XDR_RING_ENTRIES:-1048576}"
+    # Test setting: page recovery scans after 2 digests per partition, so
+    # the paging path runs in every recovery (production default 200000).
+    CE_XDR_SCAN_MAX: "${CE_XDR_SCAN_MAX:-2}"
+  healthcheck:
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/3000"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+  networks: [aerospike-ce-xdr-cluster-net]
+
+x-daemon: &daemon
+  image: aerospike-ce-xdr-daemon:latest
+  restart: unless-stopped
+
+services:
+  server-dc1-n1:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n1
+    hostname: server-dc1-n1
+    volumes:
+      - ./config/cluster/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  server-dc1-n2:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n2
+    hostname: server-dc1-n2
+    volumes:
+      - ./config/cluster/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  server-dc1-n3:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n3
+    hostname: server-dc1-n3
+    volumes:
+      - ./config/cluster/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  server-dc2-n1:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n1
+    hostname: server-dc2-n1
+    volumes:
+      - ./config/cluster/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  server-dc2-n2:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n2
+    hostname: server-dc2-n2
+    volumes:
+      - ./config/cluster/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  server-dc2-n3:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n3
+    hostname: server-dc2-n3
+    volumes:
+      - ./config/cluster/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n1:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n1
+    network_mode: "service:server-dc1-n1"
+    depends_on:
+      server-dc1-n1: { condition: service_healthy }
+    volumes:
+      - ./config/cluster/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  daemon-dc1-n2:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n2
+    network_mode: "service:server-dc1-n2"
+    depends_on:
+      server-dc1-n2: { condition: service_healthy }
+    volumes:
+      - ./config/cluster/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  daemon-dc1-n3:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n3
+    network_mode: "service:server-dc1-n3"
+    depends_on:
+      server-dc1-n3: { condition: service_healthy }
+    volumes:
+      - ./config/cluster/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  daemon-dc2-n1:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n1
+    network_mode: "service:server-dc2-n1"
+    depends_on:
+      server-dc2-n1: { condition: service_healthy }
+    volumes:
+      - ./config/cluster/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  daemon-dc2-n2:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n2
+    network_mode: "service:server-dc2-n2"
+    depends_on:
+      server-dc2-n2: { condition: service_healthy }
+    volumes:
+      - ./config/cluster/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  daemon-dc2-n3:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n3
+    network_mode: "service:server-dc2-n3"
+    depends_on:
+      server-dc2-n3: { condition: service_healthy }
+    volumes:
+      - ./config/cluster/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  tests:
+    image: aerospike-ce-xdr-tests:latest
+    container_name: aerospike-ce-xdr-cluster-tests
+    profiles: [test]
+    networks: [aerospike-ce-xdr-cluster-net]
+    working_dir: /tests
+    environment:
+      DC1_HOST: server-dc1-n1
+      DC2_HOST: server-dc2-n1
+      COMPOSE_PREFIX: aerospike-ce-xdr-cluster
+      CLUSTER_NODES: "3"
+      PROMETHEUS_URL: http://prometheus:9090
+    volumes:
+      - ./tests:/tests
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["pytest", "-v", "-p", "no:cacheprovider", "-m", "not slow"]
+
+  # Optional: --profile monitoring (no host port; query it from this network).
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: aerospike-ce-xdr-cluster-prometheus
+    profiles: [monitoring]
+    networks: [aerospike-ce-xdr-cluster-net]
+    volumes:
+      - ./monitoring/prometheus.cluster.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+
+networks:
+  aerospike-ce-xdr-cluster-net:
+    name: aerospike-ce-xdr-cluster-net

@@ -9,10 +9,14 @@
 
 namespace cexdr {
 
-struct PeerCfg {
-	std::string name; // remote DC name
-	std::string host; // remote aerospike-ce-xdr address
+struct PeerAddr {
+	std::string host;
 	int port = 3100;
+};
+
+struct PeerCfg {
+	std::string name;            // remote DC name
+	std::vector<PeerAddr> addrs; // remote aerospike-ce-xdr daemons (any of them)
 };
 
 struct Config {
@@ -42,6 +46,20 @@ struct Config {
 	int connect_timeout_ms = 3000;
 	uint64_t reconnect_max_backoff_ms = 1000;
 	Level log_level = Level::INFO;
+
+	// Prometheus text exposition on http://<metrics-listen>/metrics (empty - off).
+	std::string metrics_host = "0.0.0.0";
+	int metrics_port = 9146;
+
+	// Cluster: a node that stopped mastering a partition keeps its published
+	// LST below records it could no longer ship for this long, so the new
+	// master's recovery point covers them.
+	uint64_t handoff_grace_ms = 30000;
+	// A departed node's LST still bounds the safe point for this long (new
+	// masters pick up its partitions and hold their own LST meanwhile) ...
+	uint64_t departed_safe_grace_ms = 60000;
+	// ... and still bounds recovery points (and is kept) for this long.
+	uint64_t departed_retain_ms = 3600000;
 };
 
 bool load_config(const std::string& path, Config& cfg, std::string& err);

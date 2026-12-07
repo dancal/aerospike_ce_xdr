@@ -82,15 +82,60 @@ load_config(const std::string& path, Config& cfg, std::string& err)
 				return bad("expected host:port");
 			}
 		}
-		else if (key == "peer" && args.size() == 2) {
+		else if (key == "peer" && args.size() >= 2) {
+			// peer <dc> <host:port>[,<host:port>...] [<host:port> ...]
 			PeerCfg p;
 			p.name = args[0];
 
-			if (! parse_host_port(args[1], p.host, p.port)) {
-				return bad("expected <name> <host:port>");
+			for (size_t i = 1; i < args.size(); i++) {
+				std::string list = args[i];
+				size_t at = 0;
+
+				while (at <= list.size()) {
+					size_t comma = list.find(',', at);
+					std::string one = list.substr(at, comma == std::string::npos ?
+							std::string::npos : comma - at);
+
+					if (! one.empty()) {
+						PeerAddr a;
+
+						if (! parse_host_port(one, a.host, a.port)) {
+							return bad("expected <name> <host:port>[,<host:port>...]");
+						}
+
+						p.addrs.push_back(a);
+					}
+
+					if (comma == std::string::npos) {
+						break;
+					}
+
+					at = comma + 1;
+				}
+			}
+
+			if (p.addrs.empty()) {
+				return bad("peer needs at least one address");
 			}
 
 			cfg.peers.push_back(p);
+		}
+		else if (key == "metrics-listen" && args.size() == 1) {
+			if (args[0] == "off") {
+				cfg.metrics_host.clear();
+			}
+			else if (! parse_host_port(args[0], cfg.metrics_host, cfg.metrics_port)) {
+				return bad("expected host:port or off");
+			}
+		}
+		else if (key == "handoff-grace-ms" && num(n)) {
+			cfg.handoff_grace_ms = n;
+		}
+		else if (key == "departed-safe-grace-ms" && num(n)) {
+			cfg.departed_safe_grace_ms = n;
+		}
+		else if (key == "departed-retain-ms" && num(n)) {
+			cfg.departed_retain_ms = n;
 		}
 		else if (key == "lst-margin-ms" && num(n)) {
 			cfg.lst_margin_ms = n;

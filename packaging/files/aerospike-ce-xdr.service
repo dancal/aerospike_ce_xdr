@@ -1,0 +1,22 @@
+[Unit]
+Description=Aerospike CE XDR - cross-datacenter replication daemon
+Documentation=https://github.com/dancal/aerospike_ce_xdr
+# Ships what the local node masters; waits for the node if it is not up yet.
+After=network-online.target aerospike.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/aerospike-ce-xdr --config /etc/aerospike-ce-xdr/aerospike-ce-xdr.conf
+Restart=always
+RestartSec=2
+LimitNOFILE=100000
+# Stateless on disk - progress lives in the namespace's _ce_xdr set.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

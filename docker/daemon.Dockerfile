@@ -3,9 +3,10 @@ FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends g++ make && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY VERSION /VERSION
 COPY daemon/Makefile ./
 COPY daemon/src ./src
-RUN make -j"$(nproc)" && strip build/aerospike-ce-xdr
+RUN make -j"$(nproc)" VERSION="$(cat /VERSION)" && strip build/aerospike-ce-xdr
 
 FROM ubuntu:24.04
 COPY --from=build /src/build/aerospike-ce-xdr /usr/bin/aerospike-ce-xdr

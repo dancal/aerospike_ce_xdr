@@ -1,9 +1,9 @@
 diff --git a/as/include/base/xdr_ext.h b/as/include/base/xdr_ext.h
 new file mode 100644
-index 00000000..910a6778
+index 00000000..885b20f3
 --- /dev/null
 +++ b/as/include/base/xdr_ext.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,136 @@
 +/*
 + * xdr_ext.h
 + *
@@ -66,6 +66,7 @@ index 00000000..910a6778
 +#define XDR_CMD_SCAN 3
 +#define XDR_CMD_SET_SAFE_LUT 4
 +#define XDR_CMD_STATUS 5
++#define XDR_CMD_CLUSTER 6
 +
 +static inline uint64_t
 +xdr_stamp_make(uint64_t lut, uint8_t src_id)
@@ -311,6 +312,61 @@ index f393c3b1..a0dd609b 100644
  			cf_warning(AS_INFO, "xdr-tomb-raider-threads is enterprise-only");
  			return false;
  		}
+diff --git a/as/src/base/record.c b/as/src/base/record.c
+index 32596fc8..0cc9796b 100644
+--- a/as/src/base/record.c
++++ b/as/src/base/record.c
+@@ -235,15 +235,10 @@ as_record_replace_if_better(as_remote_record* rr)
+ 			record_replace_failed(rr, &r_ref, NULL);
+ 			return result == 0 ? AS_ERR_RECORD_EXISTS : AS_ERR_GENERATION;
+ 		}
+-		// else - replica write, result == 0 - submit to XDR in case migration
+-		// (which does not submit to XDR) had passed the replica write.
+-
+-		// Save for XDR submit outside record lock.
+-		as_xdr_submit_info submit_info;
+-
+-		as_xdr_get_submit_info(r, r->last_update_time, &submit_info);
++		// else - replica write, result == 0. CE XDR: replicas do not feed the
++		// change ring - the master's sidecar ships, and a new master recovers
++		// what its predecessor had not shipped (ownership-gain scan).
+ 		record_replace_failed(rr, &r_ref, NULL);
+-		as_xdr_submit(ns, &submit_info);
+ 
+ 		return AS_ERR_RECORD_EXISTS;
+ 	}
+@@ -320,9 +315,6 @@ as_record_replace_if_better(as_remote_record* rr)
+ 	// Note - deal with key after reading existing record (if such), in case
+ 	// we're dropping the key.
+ 
+-	// Save for XDR submit.
+-	uint64_t prev_lut = r->last_update_time;
+-
+ 	if (is_rr_mrt(rr) || is_rr_mrt_monitor_write(rr, as_index_get_set_id(r))) {
+ 		rd.which_current_swb = SWB_MRT_SHORT_LIVED;
+ 	}
+@@ -345,20 +337,11 @@ as_record_replace_if_better(as_remote_record* rr)
+ 
+ 	record_replaced(r, rr);
+ 
+-	// Save for XDR submit outside record lock.
+-	as_xdr_submit_info submit_info;
+-
+-	if (rr->via == VIA_REPLICATION) {
+-		as_xdr_get_submit_info(r, prev_lut, &submit_info);
+-	}
++	// CE XDR: replica writes do not feed the change ring (see above).
+ 
+ 	as_storage_record_close(&rd);
+ 	as_record_done(&r_ref, ns);
+ 
+-	if (rr->via == VIA_REPLICATION) {
+-		as_xdr_submit(ns, &submit_info);
+-	}
+-
+ 	return AS_OK;
+ }
+ 
 diff --git a/as/src/base/record_ce.c b/as/src/base/record_ce.c
 index 25e5646d..b4eeec5a 100644
 --- a/as/src/base/record_ce.c
@@ -521,10 +577,10 @@ index 9ac9d354..73675ca3 100644
  bool
 diff --git a/as/src/base/xdr_ext.c b/as/src/base/xdr_ext.c
 new file mode 100644
-index 00000000..d08f0939
+index 00000000..e5dbda4b
 --- /dev/null
 +++ b/as/src/base/xdr_ext.c
-@@ -0,0 +1,902 @@
+@@ -0,0 +1,990 @@
 +/*
 + * xdr_ext.c
 + *
@@ -559,6 +615,7 @@ index 00000000..d08f0939
 +#include "citrusleaf/cf_digest.h"
 +
 +#include "cf_mutex.h"
++#include "vector.h"
 +#include "cf_thread.h"
 +#include "log.h"
 +#include "socket.h"
@@ -568,6 +625,7 @@ index 00000000..d08f0939
 +#include "base/index.h"
 +#include "base/proto.h"
 +#include "base/transaction.h"
++#include "fabric/exchange.h"
 +#include "fabric/partition.h"
 +#include "storage/storage.h"
 +#include "transaction/rw_utils.h"
@@ -626,6 +684,9 @@ index 00000000..d08f0939
 +static uint64_t g_safe_lut[AS_NAMESPACE_SZ];
 +static uint64_t g_epoch;
 +static uint64_t g_ring_capacity = RING_DEFAULT_CAPACITY;
++// Digests per partition per SCAN response (env CE_XDR_SCAN_MAX, for tests) -
++// larger partitions are resumed by the daemon.
++static uint32_t g_scan_max = MAX_SCAN_DIGESTS;
 +static uint64_t g_n_raided[AS_NAMESPACE_SZ];
 +static uint64_t g_n_requests;
 +
@@ -848,6 +909,14 @@ index 00000000..d08f0939
 +xdr_ext_init(void)
 +{
 +	g_epoch = cf_getns() ^ ((uint64_t)getpid() << 32);
++
++	const char* scan_env = getenv("CE_XDR_SCAN_MAX");
++
++	if (scan_env != NULL && atoi(scan_env) > 0 &&
++			atoi(scan_env) <= MAX_SCAN_DIGESTS) {
++		g_scan_max = (uint32_t)atoi(scan_env);
++		cf_info(AS_XDR, "scan max %u digests per partition response", g_scan_max);
++	}
 +
 +	const char* env = getenv("CE_XDR_RING_ENTRIES");
 +
@@ -1155,8 +1224,28 @@ index 00000000..d08f0939
 +	uint32_t pid_begin = ib_u32(ib);
 +	uint32_t pid_end = ib_u32(ib);
 +	uint64_t since_lut = ib_u64(ib);
++	bool ok = ib->ok;
++	// Optional - skip partitions this node is not the (acting) master of, so
++	// a cluster ships each record from one node only.
++	uint8_t masters_only = 0;
 +
-+	if (! ib->ok || pid_begin >= pid_end || pid_end > AS_PARTITIONS) {
++	ib_get(ib, &masters_only, 1);
++
++	// Optional - resume a single truncated partition after this digest (the
++	// last one returned), so partitions of any size are scanned completely.
++	uint8_t has_resume = 0;
++	cf_digest resume;
++
++	if (ib_get(ib, &has_resume, 1) && has_resume != 0 &&
++			! ib_get(ib, &resume, sizeof(resume))) {
++		has_resume = 0;
++	}
++
++	if (has_resume != 0 && pid_end - pid_begin != 1) {
++		ok = false;
++	}
++
++	if (! ok || pid_begin >= pid_end || pid_end > AS_PARTITIONS) {
 +		ob_u8(ob, AS_ERR_PARAMETER);
 +		return;
 +	}
@@ -1167,18 +1256,27 @@ index 00000000..d08f0939
 +	scan_ctx ctx = {
 +			.ns = ns,
 +			.since_lut = since_lut,
-+			.digests = cf_malloc(sizeof(cf_digest) * MAX_SCAN_DIGESTS),
-+			.max = MAX_SCAN_DIGESTS,
++			.digests = cf_malloc(sizeof(cf_digest) * g_scan_max),
++			.max = g_scan_max,
 +			.meta_set_id = meta_set_id(ns)
 +	};
 +
 +	for (uint32_t pid = pid_begin; pid < pid_end; pid++) {
++		if (masters_only != 0 &&
++				as_partition_writable_node(ns, pid) != g_config.self_node) {
++			ob_u32(ob, pid);
++			ob_u8(ob, 1);
++			ob_u32(ob, 0);
++			continue;
++		}
++
 +		as_partition_reservation rsv;
 +
 +		as_partition_reserve(ns, pid, &rsv);
 +
 +		ctx.n = 0;
-+		as_index_reduce(rsv.tree, scan_reduce_cb, &ctx);
++		as_index_reduce_from(rsv.tree, has_resume != 0 ? &resume : NULL,
++				scan_reduce_cb, &ctx);
 +
 +		as_partition_release(&rsv);
 +
@@ -1235,6 +1333,49 @@ index 00000000..d08f0939
 +	ob_u64(ob, as_load_uint64(&g_n_raided[ns->ix]));
 +	ob_u64(ob, cf_clepoch_milliseconds());
 +	ob_u64(ob, as_load_uint64(&ns->n_objects));
++}
++
++// Cluster view for the sidecar: cluster key, self, succession list and the
++// partitions this node currently masters (bitmap, bit pid).
++static void
++cmd_cluster(as_namespace* ns, obuf* ob)
++{
++	uint8_t buf[AS_CLUSTER_SZ * sizeof(cf_node)];
++	cf_vector succession = { 0 };
++
++	cf_vector_init_with_buf(&succession, sizeof(cf_node), AS_CLUSTER_SZ, buf,
++			VECTOR_FLAG_INITZERO);
++	as_exchange_succession(&succession);
++
++	uint8_t bitmap[AS_PARTITIONS / 8] = { 0 };
++	uint32_t n_masters = 0;
++
++	for (uint32_t pid = 0; pid < AS_PARTITIONS; pid++) {
++		if (as_partition_writable_node(ns, pid) == g_config.self_node) {
++			bitmap[pid >> 3] |= (uint8_t)(1 << (pid & 7));
++			n_masters++;
++		}
++	}
++
++	uint32_t n_nodes = cf_vector_size(&succession);
++
++	ob_u8(ob, AS_OK);
++	ob_u64(ob, as_exchange_cluster_key());
++	ob_u64(ob, g_config.self_node);
++	ob_u8(ob, as_exchange_is_at_rest() ? 1 : 0);
++	ob_u32(ob, n_masters);
++	ob_u32(ob, n_nodes);
++
++	for (uint32_t i = 0; i < n_nodes; i++) {
++		cf_node node;
++
++		cf_vector_get(&succession, i, &node);
++		ob_u64(ob, node);
++	}
++
++	ob_put(ob, bitmap, sizeof(bitmap));
++
++	cf_vector_destroy(&succession);
 +}
 +
 +static bool
@@ -1301,6 +1442,9 @@ index 00000000..d08f0939
 +			break;
 +		case XDR_CMD_STATUS:
 +			cmd_status(ns, &ob);
++			break;
++		case XDR_CMD_CLUSTER:
++			cmd_cluster(ns, &ob);
 +			break;
 +		default:
 +			ob_u8(&ob, AS_ERR_PARAMETER);
@@ -1573,7 +1717,7 @@ index 24e299eb..ee248b07 100644
  	uint16_t old_generation = r->generation; // includes regime!
  	uint32_t old_void_time = r->void_time;
 diff --git a/as/src/transaction/rw_utils_ce.c b/as/src/transaction/rw_utils_ce.c
-index c9eea9b9..7399d59e 100644
+index c9eea9b9..0f205337 100644
 --- a/as/src/transaction/rw_utils_ce.c
 +++ b/as/src/transaction/rw_utils_ce.c
 @@ -29,6 +29,10 @@
@@ -1722,7 +1866,7 @@ index c9eea9b9..7399d59e 100644
  	}
  }
  
-@@ -165,70 +244,264 @@ unwind_index_metadata(const as_record* old_r, as_record* r)
+@@ -165,70 +244,276 @@ unwind_index_metadata(const as_record* old_r, as_record* r)
  	r->void_time = old_r->void_time;
  	r->last_update_time = old_r->last_update_time;
  	r->generation = old_r->generation;
@@ -1765,20 +1909,36 @@ index c9eea9b9..7399d59e 100644
 +		}
 +	}
 +
-+	if (max_lut > r->last_update_time) {
-+		r->last_update_time = max_lut;
-+	}
-+
 +	// Void-time: last writer wins by record LUT (a write, touch or TTL change
 +	// at the source bumps its record LUT). Equal LUTs, or no source LUT, fall
 +	// back to max-merge (0 means never expire and dominates) - deterministic.
 +	as_msg_field* f = as_msg_field_get(m, AS_MSG_FIELD_TYPE_XDR_VOID_TIME);
 +	uint32_t f_sz = f != NULL ? as_msg_field_get_value_sz(f) : 0;
++	bool has_vt = f_sz == sizeof(uint32_t) ||
++			f_sz == sizeof(uint32_t) + sizeof(uint64_t);
++	uint64_t in_lut = has_vt && f_sz != sizeof(uint32_t) ?
++			cf_swap_from_be64(*(uint64_t*)(f->data + sizeof(uint32_t))) : 0;
 +
-+	if (f_sz == sizeof(uint32_t) || f_sz == sizeof(uint32_t) + sizeof(uint64_t)) {
++	// The record keeps the source's version time, not the time it arrived
++	// here - so the next shipped state of the record is compared with the
++	// state it was made from (TTL LWW), whatever the shipping delay. It never
++	// goes backwards and dominates every incoming bin stamp (HLC invariant).
++	uint64_t lut = g_xdr_wctx.old_lut;
++
++	if (max_lut > lut) {
++		lut = max_lut;
++	}
++
++	if (in_lut > lut) {
++		lut = in_lut;
++	}
++
++	if (lut != 0) {
++		r->last_update_time = lut;
++	}
++
++	if (has_vt) {
 +		uint32_t in_vt = cf_swap_from_be32(*(uint32_t*)f->data);
-+		uint64_t in_lut = f_sz == sizeof(uint32_t) ? 0 :
-+				cf_swap_from_be64(*(uint64_t*)(f->data + sizeof(uint32_t)));
 +		uint32_t old_vt = g_xdr_wctx.old_void_time;
 +
 +		if (! g_xdr_wctx.old_live || (in_lut != 0 &&
@@ -1791,10 +1951,6 @@ index c9eea9b9..7399d59e 100644
 +		else {
 +			r->void_time = (in_vt == 0 || old_vt == 0) ?
 +					0 : (in_vt > old_vt ? in_vt : old_vt);
-+		}
-+
-+		if (in_lut > r->last_update_time) {
-+			r->last_update_time = in_lut;
 +		}
 +	}
  }
@@ -1995,7 +2151,7 @@ index c9eea9b9..7399d59e 100644
  	rd->n_bins = 0;
  }
  
-@@ -239,6 +512,10 @@ delete_all_bins(as_storage_rd* rd)
+@@ -239,6 +524,10 @@ delete_all_bins(as_storage_rd* rd)
  void
  write_delete_record(as_record* r, as_index_tree* tree)
  {

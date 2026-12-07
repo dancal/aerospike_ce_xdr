@@ -1,0 +1,7 @@
+temps/
+dist/
+logs/
+perf_results/
+research_notes/
+daemon/build/
+.git/

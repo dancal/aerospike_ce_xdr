@@ -1,7 +1,13 @@
 // aerospike-ce-xdr - shipper (local ring -> remote daemon), receiver (remote daemon ->
-// local node), safe-LUT publisher.
+// local node), publisher (cluster view, checkpoints, safe-LUT), metrics.
+//
+// One daemon runs beside every node of a cluster. Each ships the changes its
+// own node made as (acting) master; the shared _ce_xdr records hold every
+// node's progress, from which the cluster-wide recovery and safe points are
+// derived (see README "클러스터").
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -17,30 +23,59 @@
 
 namespace cexdr {
 
+// Partitions this node gained (became master of) - shipped by scan from a
+// point every node of the cluster had reached.
+struct GainWork {
+	std::vector<bool> pids;
+	uint64_t since = 0;
+	uint32_t n = 0;
+};
+
 // Per remote DC state, shared by its shipper, the receiver and the publisher.
 struct PeerState {
 	PeerCfg cfg;
 
-	// Outbound: every local change stamped below lst is applied at the peer.
+	// Outbound: every change this node made as master stamped below lst is
+	// applied at the peer. Published (checkpointed) as eff_lst().
 	std::atomic<uint64_t> lst{ 0 };
-	// Inbound: every peer change stamped below this is applied here.
-	std::atomic<uint64_t> inbound_lst{ 0 };
+	// Lowest recovery point of pending partition-gain scans (0 - none).
+	std::atomic<uint64_t> hold{ 0 };
+	// Records lost to a partition handoff before they were shipped.
+	std::atomic<uint64_t> skip_hold{ 0 };
+	std::atomic<uint64_t> skip_hold_until{ 0 }; // mono ms
+	// Cluster-wide (from the _ce_xdr records): min published LST of every
+	// node (0 - unknown) and what the peer cluster told us about itself.
+	std::atomic<uint64_t> cluster_lst{ 0 };
+	std::atomic<uint64_t> inbound_lst{ 0 };  // max over this cluster's receivers
+	std::atomic<uint64_t> inbound_rx{ 0 };   // received by this node
+	std::atomic<uint32_t> nodes_reporting{ 0 };
+
 	std::atomic<uint64_t> remote_epoch{ 0 };
-	// Peer lost its data (server restart) - re-ship every bin, whatever its
+	// Peer lost its data (cluster restart) - re-ship every bin, whatever its
 	// origin, until a full recovery completes.
 	std::atomic<bool> resync_all{ false };
+
+	std::mutex gain_lock;
+	GainWork gain;
+	std::atomic<uint32_t> gain_pending{ 0 };
 
 	std::atomic<bool> connected{ false };
 	std::atomic<bool> recovering{ false };
 	std::atomic<uint64_t> ring_seq{ 0 };
+	std::atomic<uint64_t> ring_backlog{ 0 };
 	std::atomic<uint64_t> n_records_shipped{ 0 };
 	std::atomic<uint64_t> n_bins_shipped{ 0 };
 	std::atomic<uint64_t> n_batches{ 0 };
 	std::atomic<uint64_t> n_recoveries{ 0 };
+	std::atomic<uint64_t> n_gain_recoveries{ 0 };
+	std::atomic<uint64_t> n_handoff_skips{ 0 };
 	std::atomic<uint64_t> n_ship_errors{ 0 };
 	std::atomic<uint64_t> n_skipped_remote{ 0 }; // rejected permanently by peer
 	std::atomic<uint64_t> n_ring_gaps{ 0 }; // change ring overflowed under us
 	std::atomic<uint64_t> n_scan_catchups{ 0 }; // backlog -> catch up by scan
+	std::atomic<uint64_t> n_connects{ 0 };
+
+	uint64_t eff_lst() const;
 };
 
 struct ReceiverStats {
@@ -50,6 +85,7 @@ struct ReceiverStats {
 	std::atomic<uint64_t> n_skipped{ 0 };
 	std::atomic<uint64_t> n_failed{ 0 };
 	std::atomic<uint64_t> n_connections{ 0 };
+	std::atomic<uint64_t> n_active{ 0 };
 };
 
 struct ApplyJob {
@@ -72,6 +108,7 @@ class ApplyPool {
 public:
 	void start(const Config& cfg);
 	void submit(const std::shared_ptr<ApplyJob>& job);
+	size_t queued();
 
 private:
 	void worker(LocalClient& lc);
@@ -90,17 +127,21 @@ public:
 	int run(); // blocks until g_stop
 
 	std::string stats_json();
+	std::string metrics_text();
 
 private:
 	void shipper_main(PeerState* peer);
 	void receiver_main();
 	void connection_main(int fd, std::string from);
 	void publisher_main();
+	void metrics_main();
 
 	// Shipper helpers.
-	bool peer_connect(PeerState* peer, int& fd, uint64_t& remote_epoch);
+	bool peer_connect(PeerState* peer, size_t& addr_ix, int& fd,
+			uint64_t& remote_epoch);
 	bool ship_digests(PeerState* peer, int fd, LocalClient& lc,
-			const std::vector<Digest>& digests, uint8_t local_src, bool all_bins);
+			const std::vector<Digest>& digests, bool all_bins,
+			std::vector<Digest>* missing);
 	struct Inflight {
 		uint64_t id;
 		size_t n_recs;
@@ -112,12 +153,26 @@ private:
 	bool wait_ack(PeerState* peer, int fd, std::deque<Inflight>& inflight);
 	bool recover(PeerState* peer, int fd, LocalClient& lc, uint64_t& seq,
 			uint64_t& epoch, bool& need_recovery);
+	bool scan_ship(PeerState* peer, int fd, LocalClient& lc,
+			const std::vector<bool>* pids, uint64_t since, bool all_bins,
+			uint64_t& n_digests, bool& need_recovery);
+	bool recover_gain(PeerState* peer, int fd, LocalClient& lc,
+			bool& need_recovery);
 	bool heartbeat(PeerState* peer, int fd, uint64_t& remote_epoch);
 	void handle_remote_epoch(PeerState* peer, uint64_t epoch, bool& need_recovery);
-	void checkpoint(PeerState* peer, LocalClient& lc);
-	void load_checkpoint(PeerState* peer, LocalClient& lc);
-	Digest checkpoint_digest(const PeerState* peer) const;
 
+	// Cluster metadata (_ce_xdr records).
+	Digest meta_digest(const std::string& id) const;
+	Digest out_digest(const PeerState* peer) const;
+	Digest in_digest(const PeerState* peer) const;
+	Digest epoch_digest() const;
+	void load_checkpoint(PeerState* peer, LocalClient& lc);
+	void checkpoint(PeerState* peer, LocalClient& lc, uint64_t now_ms);
+	bool cluster_floor(PeerState* peer, LocalClient& lc, uint64_t now_ms,
+			uint64_t retain_ms, bool require_all, uint64_t& floor,
+			uint32_t* n_reporting, std::vector<uint64_t>* missing);
+	bool check_cluster_epoch(LocalClient& lc, bool create);
+	void refresh_cluster(LocalClient& lc, uint64_t now_ms);
 
 	PeerState* peer_by_name(const std::string& name);
 
@@ -132,10 +187,30 @@ private:
 	std::atomic<uint64_t> safe_lut_{ 0 };
 	std::atomic<uint64_t> n_tombstones_{ 0 };
 	std::atomic<uint64_t> n_raided_{ 0 };
+	std::atomic<uint64_t> n_objects_{ 0 };
 	std::atomic<uint64_t> ring_next_{ 0 };
 	std::atomic<uint64_t> ring_overwritten_{ 0 };
+	std::atomic<uint64_t> start_ms_{ 0 };
+	std::atomic<uint64_t> n_scan_pages_{ 0 }; // partitions scanned in pages
+
+	// Cluster.
+	std::atomic<uint64_t> node_id_{ 0 };
+	std::atomic<uint64_t> cluster_key_{ 0 };
+	std::atomic<uint32_t> cluster_size_{ 0 };
+	std::atomic<uint32_t> n_masters_{ 0 };
+	std::atomic<uint64_t> cluster_epoch_{ 0 };
+	std::atomic<uint64_t> n_cluster_changes_{ 0 };
+	std::atomic<uint64_t> n_partitions_gained_{ 0 };
+	std::array<std::atomic<bool>, N_PARTITIONS> owned_{};
+	bool owned_init_ = false;
+	std::mutex cluster_lock_;
+	std::vector<uint64_t> cluster_nodes_;
+	uint32_t epoch_missing_ = 0;
+
 	uint64_t batch_id_ = 0;
 	std::mutex batch_id_lock_;
 };
+
+std::string b36(uint64_t v);
 
 } // namespace cexdr
