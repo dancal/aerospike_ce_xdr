@@ -1,0 +1,82 @@
+# aerospike-ce-xdr local test bed: two single-node CE clusters (DC1, DC2) and
+# one aerospike-ce-xdr daemon sidecar per node. Nothing is published on host ports - the host is shared.
+name: aerospike-ce-xdr
+
+x-server: &server
+  image: aerospike-ce-xdr-server:latest
+  restart: "no"
+  environment:
+    # Change ring size per XDR namespace (28 B/entry). Beyond it the daemon
+    # catches up by LST scan.
+    CE_XDR_RING_ENTRIES: "${CE_XDR_RING_ENTRIES:-4194304}"
+  healthcheck:
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/3000"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+  networks: [aerospike-ce-xdr-net]
+
+x-daemon: &daemon
+  image: aerospike-ce-xdr-daemon:latest
+  build:
+    context: .
+    dockerfile: docker/daemon.Dockerfile
+  restart: unless-stopped
+
+services:
+  server-dc1:
+    <<: *server
+    container_name: aerospike-ce-xdr-server-dc1
+    hostname: server-dc1
+    volumes:
+      - ./config/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  server-dc2:
+    <<: *server
+    container_name: aerospike-ce-xdr-server-dc2
+    hostname: server-dc2
+    volumes:
+      - ./config/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  # Sidecars share the node's network namespace: the server only accepts XDR
+  # control requests over loopback, and peer daemons reach it at <node>:3100.
+  daemon-dc1:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-daemon-dc1
+    network_mode: "service:server-dc1"
+    depends_on:
+      server-dc1: { condition: service_healthy }
+    volumes:
+      - ./config/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  daemon-dc2:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-daemon-dc2
+    network_mode: "service:server-dc2"
+    depends_on:
+      server-dc2: { condition: service_healthy }
+    volumes:
+      - ./config/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+
+  tests:
+    image: aerospike-ce-xdr-tests:latest
+    build:
+      context: docker
+      dockerfile: tests.Dockerfile
+    container_name: aerospike-ce-xdr-tests
+    profiles: [test]
+    networks: [aerospike-ce-xdr-net]
+    working_dir: /tests
+    environment:
+      DC1_HOST: server-dc1
+      DC2_HOST: server-dc2
+      COMPOSE_PREFIX: aerospike-ce-xdr
+    volumes:
+      - ./tests:/tests
+      # Fault-injection tests restart containers.
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["pytest", "-v", "-p", "no:cacheprovider"]
+
+networks:
+  aerospike-ce-xdr-net:
+    name: aerospike-ce-xdr-net

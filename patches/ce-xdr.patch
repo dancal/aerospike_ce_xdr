@@ -1,0 +1,2046 @@
+diff --git a/as/include/base/xdr_ext.h b/as/include/base/xdr_ext.h
+new file mode 100644
+index 00000000..910a6778
+--- /dev/null
++++ b/as/include/base/xdr_ext.h
+@@ -0,0 +1,135 @@
++/*
++ * xdr_ext.h
++ *
++ * CE XDR extension - bin-level last-writer-wins convergence, record/bin
++ * tombstones, change ring and the type-5 control protocol used by the external
++ * aerospike-ce-xdr daemon.
++ *
++ * Licensed under the GNU Affero General Public License v3 (same as CE).
++ */
++
++#pragma once
++
++//==========================================================
++// Includes.
++//
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "citrusleaf/cf_digest.h"
++
++//==========================================================
++// Forward declarations.
++//
++
++struct as_bin_s;
++struct as_index_s;
++struct as_namespace_s;
++struct as_storage_rd_s;
++struct as_transaction_s;
++
++//==========================================================
++// Typedefs & constants.
++//
++
++// Reserved tombstone bin carrying the record-level "delete floor" stamp. It is
++// never live, so clients never see it.
++#define XDR_FLOOR_BIN_NAME "__xdr_floor__"
++
++// Reserved set used by aerospike-ce-xdr for its own checkpoints - never fed to the ring.
++#define XDR_META_SET_NAME "_ce_xdr"
++
++// Op-level stamp encoding on the wire (8 bytes, after as_msg_op name):
++//   bits 63..56 - src-id, bits 39..0 - LUT (ms since citrusleaf epoch).
++#define XDR_STAMP_LUT_MASK 0xFFFFFFFFFFUL
++#define XDR_STAMP_SRC_SHIFT 56
++
++// Local writes may not be stamped more than this far behind an existing LUT
++// (hard cap on clock skew).
++#define XDR_MAX_SKEW_MS (60 * 1000UL)
++
++// Custom as_msg field carrying the type-5 command payload.
++#define AS_MSG_FIELD_TYPE_XDR_CMD 250
++// Custom as_msg field carrying the source void-time (XDR writes only).
++#define AS_MSG_FIELD_TYPE_XDR_VOID_TIME 251
++
++// Type-5 commands.
++#define XDR_CMD_PULL 1
++#define XDR_CMD_READ_META 2
++#define XDR_CMD_SCAN 3
++#define XDR_CMD_SET_SAFE_LUT 4
++#define XDR_CMD_STATUS 5
++
++static inline uint64_t
++xdr_stamp_make(uint64_t lut, uint8_t src_id)
++{
++	return ((uint64_t)src_id << XDR_STAMP_SRC_SHIFT) | (lut & XDR_STAMP_LUT_MASK);
++}
++
++static inline uint64_t
++xdr_stamp_lut(uint64_t stamp)
++{
++	return stamp & XDR_STAMP_LUT_MASK;
++}
++
++static inline uint8_t
++xdr_stamp_src(uint64_t stamp)
++{
++	return (uint8_t)(stamp >> XDR_STAMP_SRC_SHIFT);
++}
++
++// Returns <0 if (l1,s1) < (l2,s2), 0 if equal, >0 if greater.
++static inline int
++xdr_stamp_cmp(uint64_t l1, uint8_t s1, uint64_t l2, uint8_t s2)
++{
++	if (l1 != l2) {
++		return l1 < l2 ? -1 : 1;
++	}
++
++	if (s1 != s2) {
++		return s1 < s2 ? -1 : 1;
++	}
++
++	return 0;
++}
++
++//==========================================================
++// Public API.
++//
++
++bool xdr_ext_ns_enabled(const struct as_namespace_s* ns);
++uint8_t xdr_ext_local_src_id(void);
++
++// Effective (resolved) bin stamp - lut 0 means "same as record", src 0 means
++// "local origin".
++uint64_t xdr_ext_bin_lut(const struct as_bin_s* b, const struct as_index_s* r);
++uint8_t xdr_ext_bin_src(const struct as_bin_s* b);
++
++bool xdr_ext_is_floor_bin(const struct as_bin_s* b);
++
++// Tombstone all bins and stamp the floor (local delete / replace).
++void xdr_ext_tombstone_all(struct as_storage_rd_s* rd);
++// Tombstone bins dominated by the floor, drop collectable tombstones.
++void xdr_ext_apply_floor(struct as_storage_rd_s* rd);
++
++uint64_t xdr_ext_safe_lut(const struct as_namespace_s* ns);
++
++// Lifecycle & feed.
++void xdr_ext_init(void);
++void xdr_ext_start(void);
++void xdr_ext_submit(const struct as_namespace_s* ns, const cf_digest* keyd,
++		uint64_t lut, uint16_t set_id);
++void xdr_ext_handle_request(struct as_transaction_s* tr);
++void xdr_ext_validate_config(void);
++
++// Per-write thread-local context (set in prepare_bin_metadata).
++typedef struct xdr_ext_write_ctx_s {
++	uint64_t old_lut;
++	uint32_t old_void_time;
++	bool old_live;
++	bool is_xdr;
++	bool enabled;
++} xdr_ext_write_ctx;
++
++extern __thread xdr_ext_write_ctx g_xdr_wctx;
+diff --git a/as/src/Makefile b/as/src/Makefile
+index e6b3eebb..b599c06c 100644
+--- a/as/src/Makefile
++++ b/as/src/Makefile
+@@ -47,6 +47,7 @@ BASE_HEADERS += udf_arglist.h
+ BASE_HEADERS += udf_cask.h
+ BASE_HEADERS += udf_record.h
+ BASE_HEADERS += xdr.h
++BASE_HEADERS += xdr_ext.h
+ 
+ BASE_SOURCES += aggr.c
+ BASE_SOURCES += as.c
+@@ -90,6 +91,7 @@ BASE_SOURCES += udf_aerospike.c
+ BASE_SOURCES += udf_arglist.c
+ BASE_SOURCES += udf_cask.c
+ BASE_SOURCES += udf_record.c
++BASE_SOURCES += xdr_ext.c
+ ifneq ($(STATIC_LIB),1)
+   BASE_SOURCES += main.c
+ endif
+diff --git a/as/src/base/bin_ce.c b/as/src/base/bin_ce.c
+index 10eb39e3..ab188960 100644
+--- a/as/src/base/bin_ce.c
++++ b/as/src/base/bin_ce.c
+@@ -30,6 +30,7 @@
+ #include "log.h"
+ 
+ #include "base/datamodel.h"
++#include "base/xdr_ext.h"
+ #include "storage/storage.h"
+ 
+ //==========================================================
+@@ -57,31 +58,58 @@ as_bin_get_particle_type(const as_bin* b)
+ bool
+ as_bin_particle_is_tombstone(as_particle_type type)
+ {
+-	return false;
++	// Bin tombstones are flattened as a lone AS_PARTICLE_TYPE_NULL byte.
++	return type == AS_PARTICLE_TYPE_NULL;
+ }
+ 
+ bool
+ as_bin_is_tombstone(const as_bin* b)
+ {
+-	return false;
++	return b->state == AS_BIN_STATE_TOMBSTONE;
+ }
+ 
+ bool
+ as_bin_is_live(const as_bin* b)
+ {
+-	return b->state != AS_BIN_STATE_UNUSED;
++	return b->state != AS_BIN_STATE_UNUSED &&
++			b->state != AS_BIN_STATE_TOMBSTONE;
+ }
+ 
+ void
+ as_bin_set_tombstone(as_bin* b)
+ {
+-	cf_crash(AS_BIN, "unreachable function for CE");
++	// Caller handles particle ownership (as with as_bin_remove()).
++	b->state = AS_BIN_STATE_TOMBSTONE;
++	b->particle = NULL;
+ }
+ 
+ bool
+ as_bin_empty_if_all_tombstones(as_storage_rd* rd, bool is_dd)
+ {
+-	return rd->n_bins == 0;
++	if (xdr_ext_ns_enabled(rd->ns)) {
++		// Kill bins dominated by the delete floor, collect old tombstones.
++		xdr_ext_apply_floor(rd);
++
++		for (uint16_t i = 0; i < rd->n_bins; i++) {
++			if (as_bin_is_live(&rd->bins[i])) {
++				return false;
++			}
++		}
++
++		// All tombstones - keep them as a "bin cemetery" (conflict metadata),
++		// unless nothing at all is left.
++		return true;
++	}
++
++	for (uint16_t i = 0; i < rd->n_bins; i++) {
++		if (as_bin_is_live(&rd->bins[i])) {
++			return false;
++		}
++	}
++
++	rd->n_bins = 0;
++
++	return true;
+ }
+ 
+ void
+@@ -89,4 +117,5 @@ as_bin_clear_meta(as_bin* b)
+ {
+ 	b->unused_flags = 0;
+ 	b->lut = 0;
++	b->src_id = 0;
+ }
+diff --git a/as/src/base/cfg.c b/as/src/base/cfg.c
+index 6552c9cc..cc99ccdf 100644
+--- a/as/src/base/cfg.c
++++ b/as/src/base/cfg.c
+@@ -2271,7 +2271,7 @@ as_config_init(const char* config_file)
+ 				cfg_begin_context(&state, SECURITY);
+ 				break;
+ 			case CASE_XDR_BEGIN:
+-				cfg_enterprise_only(&line);
++				// CE XDR - only 'src-id' is configured here, DCs live in aerospike-ce-xdr.
+ 				cfg_begin_context(&state, XDR);
+ 				break;
+ 			case CASE_NOT_FOUND:
+@@ -3126,7 +3126,7 @@ as_config_init(const char* config_file)
+ 				}
+ 				break;
+ 			case CASE_NAMESPACE_CONFLICT_RESOLVE_WRITES:
+-				cfg_enterprise_only(&line);
++				// CE XDR - enables bin-level convergence for this namespace.
+ 				ns->conflict_resolve_writes = cfg_bool(&line);
+ 				break;
+ 			case CASE_NAMESPACE_DEFAULT_READ_TOUCH_TTL_PCT:
+@@ -3322,16 +3322,13 @@ as_config_init(const char* config_file)
+ 				}
+ 				break;
+ 			case CASE_NAMESPACE_XDR_BIN_TOMBSTONE_TTL:
+-				cfg_enterprise_only(&line);
+ 				ns->xdr_bin_tombstone_ttl_ms =
+ 						cfg_seconds(&line, 0, MAX_ALLOWED_TTL) * 1000UL;
+ 				break;
+ 			case CASE_NAMESPACE_XDR_TOMB_RAIDER_PERIOD:
+-				cfg_enterprise_only(&line);
+ 				ns->xdr_tomb_raider_period = cfg_seconds_no_checks(&line);
+ 				break;
+ 			case CASE_NAMESPACE_XDR_TOMB_RAIDER_THREADS:
+-				cfg_enterprise_only(&line);
+ 				ns->n_xdr_tomb_raider_threads = cfg_u32(&line, 1, 128);
+ 				break;
+ 			// Sub-contexts:
+diff --git a/as/src/base/cfg_info.c b/as/src/base/cfg_info.c
+index f393c3b1..a0dd609b 100644
+--- a/as/src/base/cfg_info.c
++++ b/as/src/base/cfg_info.c
+@@ -2314,7 +2314,7 @@ cfg_set_namespace(const char* cmd, as_namespace* ns)
+ 		}
+ 	}
+ 	else if (as_info_parameter_get(cmd, "xdr-bin-tombstone-ttl", v, &v_len) == 0) {
+-		if (as_error_enterprise_only()) {
++		if (false) { // CE XDR - allowed
+ 			cf_warning(AS_INFO, "xdr-bin-tombstone-ttl is enterprise-only");
+ 			return false;
+ 		}
+@@ -2336,7 +2336,7 @@ cfg_set_namespace(const char* cmd, as_namespace* ns)
+ 	}
+ 	else if (as_info_parameter_get(cmd, "xdr-tomb-raider-period", v, &v_len) ==
+ 			0) {
+-		if (as_error_enterprise_only()) {
++		if (false) { // CE XDR - allowed
+ 			cf_warning(AS_INFO, "xdr-tomb-raider-period is enterprise-only");
+ 			return false;
+ 		}
+@@ -2351,7 +2351,7 @@ cfg_set_namespace(const char* cmd, as_namespace* ns)
+ 	}
+ 	else if (as_info_parameter_get(cmd, "xdr-tomb-raider-threads", v, &v_len) ==
+ 			0) {
+-		if (as_error_enterprise_only()) {
++		if (false) { // CE XDR - allowed
+ 			cf_warning(AS_INFO, "xdr-tomb-raider-threads is enterprise-only");
+ 			return false;
+ 		}
+diff --git a/as/src/base/record_ce.c b/as/src/base/record_ce.c
+index 25e5646d..b4eeec5a 100644
+--- a/as/src/base/record_ce.c
++++ b/as/src/base/record_ce.c
+@@ -35,6 +35,7 @@
+ #include "base/datamodel.h"
+ #include "base/index.h"
+ #include "base/set_index.h"
++#include "base/xdr_ext.h"
+ #include "storage/storage.h"
+ #include "transaction/rw_utils.h"
+ 
+@@ -65,6 +66,14 @@ as_record_set_lut(as_record* r, uint32_t regime, uint64_t now_ms,
+ 		const as_namespace* ns)
+ {
+ 	// Note - last-update-time is not allowed to go backwards!
++	if (xdr_ext_ns_enabled(ns)) {
++		// Hybrid logical clock - strictly increasing per record, so a local
++		// write always dominates every stamp it has observed.
++		r->last_update_time = r->last_update_time < now_ms ?
++				now_ms : r->last_update_time + 1;
++		return;
++	}
++
+ 	if (r->last_update_time < now_ms) {
+ 		r->last_update_time = now_ms;
+ 	}
+@@ -88,7 +97,7 @@ as_record_is_binless(const as_record* r)
+ bool
+ as_record_is_live(const as_record* r)
+ {
+-	return true;
++	return r->tombstone == 0;
+ }
+ 
+ int
+@@ -106,11 +115,31 @@ as_record_drop_stats(as_record* r, as_namespace* ns)
+ 	as_namespace_release_set_id(ns, as_index_get_set_id(r));
+ 
+ 	as_decr_uint64(&ns->n_objects);
++
++	if (r->tombstone == 1) {
++		as_decr_uint64(&ns->n_tombstones);
++
++		if (r->xdr_bin_cemetery == 1) {
++			as_decr_uint64(&ns->n_xdr_bin_cemeteries);
++		}
++	}
+ }
+ 
+ void
+ as_record_transition_stats(as_record* r, as_namespace* ns, const as_record* old_r)
+ {
++	bool was_tomb = old_r != NULL && old_r->generation != 0 &&
++			old_r->tombstone == 1;
++	bool is_tomb = r->tombstone == 1;
++
++	if (! was_tomb && is_tomb) {
++		as_incr_uint64(&ns->n_tombstones);
++		as_incr_uint64(&ns->n_xdr_bin_cemeteries);
++	}
++	else if (was_tomb && ! is_tomb) {
++		as_decr_uint64(&ns->n_tombstones);
++		as_decr_uint64(&ns->n_xdr_bin_cemeteries);
++	}
+ }
+ 
+ void
+@@ -119,13 +148,29 @@ as_record_transition_set_index(as_index_tree* tree, as_index_ref* r_ref,
+ {
+ 	as_record* r = r_ref->r;
+ 
+-	bool is_delete = n_bins == 0;
+-	bool inserted = old_r == NULL || old_r->generation == 0;
++	if (! xdr_ext_ns_enabled(ns)) {
++		bool is_delete = n_bins == 0;
++		bool inserted = old_r == NULL || old_r->generation == 0;
++
++		if (is_delete) {
++			as_set_index_delete(ns, tree, as_index_get_set_id(r), r_ref->r_h);
++		}
++		else if (inserted) {
++			as_set_index_insert(ns, tree, as_index_get_set_id(r), r_ref->r_h);
++		}
++
++		return;
++	}
++
++	// Bin cemeteries are not in the set index - only live records are.
++	bool is_live = n_bins != 0 && r->tombstone == 0;
++	bool was_live = old_r != NULL && old_r->generation != 0 &&
++			old_r->tombstone == 0;
+ 
+-	if (is_delete) {
++	if (was_live && ! is_live) {
+ 		as_set_index_delete(ns, tree, as_index_get_set_id(r), r_ref->r_h);
+ 	}
+-	else if (inserted) {
++	else if (! was_live && is_live) {
+ 		as_set_index_insert(ns, tree, as_index_get_set_id(r), r_ref->r_h);
+ 	}
+ }
+@@ -149,4 +194,9 @@ replace_index_metadata(const as_remote_record* rr, as_record* r)
+ 	r->generation = (uint16_t)rr->generation;
+ 	r->void_time = trim_void_time(rr->void_time);
+ 	r->last_update_time = rr->last_update_time;
++
++	// Replicas & migrations carry bin-cemetery state in flat extra flags.
++	r->tombstone = rr->xdr_bin_cemetery ? 1 : 0;
++	r->xdr_bin_cemetery = rr->xdr_bin_cemetery ? 1 : 0;
++	r->xdr_write = rr->xdr_write ? 1 : 0;
+ }
+diff --git a/as/src/base/udf_record.c b/as/src/base/udf_record.c
+index fedb3675..ccd2426c 100644
+--- a/as/src/base/udf_record.c
++++ b/as/src/base/udf_record.c
+@@ -330,6 +330,11 @@ udf_record_load(udf_record* urecord)
+ 	as_storage_record_get_set_name(rd);
+ 	as_storage_rd_load_key(rd);
+ 
++	// CE XDR - pin implicit bin LUTs before the record LUT moves.
++	if (urecord->tr != NULL) {
++		prepare_bin_metadata(urecord->tr, rd);
++	}
++
+ 	if (as_masking_ctx_init(NULL, rd->ns->name, rd->p_set, NULL, urecord->tr)) {
+ 		rd->mask_ctx = cf_malloc(sizeof(as_masking_ctx));
+ 		as_masking_ctx_init(rd->mask_ctx, rd->ns->name, rd->p_set, NULL,
+diff --git a/as/src/base/xdr_ce.c b/as/src/base/xdr_ce.c
+index 9ac9d354..73675ca3 100644
+--- a/as/src/base/xdr_ce.c
++++ b/as/src/base/xdr_ce.c
+@@ -34,9 +34,12 @@
+ #include "log.h"
+ #include "socket.h"
+ 
++#include "base/cfg.h"
+ #include "base/datamodel.h"
++#include "base/index.h"
+ #include "base/thr_info.h"
+ #include "base/transaction.h"
++#include "base/xdr_ext.h"
+ 
+ //==========================================================
+ // Public API.
+@@ -45,17 +48,19 @@
+ void
+ as_xdr_init(void)
+ {
++	xdr_ext_init();
+ }
+ 
+ void
+ as_xdr_start(void)
+ {
++	xdr_ext_start();
+ }
+ 
+ as_xdr_dc_cfg*
+ as_xdr_startup_create_dc(const char* dc_name)
+ {
+-	cf_crash(AS_XDR, "unreachable function for CE");
++	cf_crash_nostack(AS_XDR, "CE XDR - 'dc' contexts are configured in aerospike-ce-xdr, not in the server");
+ 	return NULL;
+ }
+ 
+@@ -74,11 +79,24 @@ void
+ as_xdr_get_submit_info(const as_record* r, uint64_t prev_lut,
+ 		as_xdr_submit_info* info)
+ {
++	info->keyd = r->keyd;
++	info->lut = r->last_update_time;
++	info->prev_lut = prev_lut;
++	info->set_id = as_index_get_set_id(r);
++	info->xdr_write = r->xdr_write == 1;
++	info->xdr_tombstone = r->tombstone == 1;
++	info->xdr_nsup_tombstone = false;
+ }
+ 
+ void
+ as_xdr_submit(const as_namespace* ns, const as_xdr_submit_info* info)
+ {
++	// Writes that arrived via XDR are never re-shipped (forward off).
++	if (info->xdr_write) {
++		return;
++	}
++
++	xdr_ext_submit(ns, &info->keyd, info->lut, info->set_id);
+ }
+ 
+ void
+@@ -107,6 +125,7 @@ as_xdr_startup_create_dc_ns_cfg(const char* ns_name)
+ void
+ as_xdr_read(as_transaction* tr)
+ {
++	xdr_ext_handle_request(tr);
+ }
+ 
+ void
+@@ -132,6 +151,8 @@ as_xdr_timer_event(cf_poll_event* events, int32_t n_events, uint32_t e_ix)
+ void
+ as_xdr_get_config(const char* cmd, cf_dyn_buf* db)
+ {
++	info_append_uint32(db, "src-id", g_config.xdr_cfg.src_id);
++	cf_dyn_buf_chomp(db);
+ }
+ 
+ bool
+diff --git a/as/src/base/xdr_ext.c b/as/src/base/xdr_ext.c
+new file mode 100644
+index 00000000..d08f0939
+--- /dev/null
++++ b/as/src/base/xdr_ext.c
+@@ -0,0 +1,902 @@
++/*
++ * xdr_ext.c
++ *
++ * CE XDR extension (server side of aerospike-ce-xdr):
++ *  - per-namespace change ring fed from as_xdr_submit(),
++ *  - type-5 (PROTO_TYPE_INTERNAL_XDR) control protocol - pull ring, read
++ *    records with bin metadata, scan partitions by LUT, set safe-LUT,
++ *  - bin-cemetery tomb raider gated by the safe-LUT published by aerospike-ce-xdr,
++ *  - bin tombstone / delete-floor helpers used by the write path.
++ *
++ * Licensed under the GNU Affero General Public License v3 (same as CE).
++ */
++
++//==========================================================
++// Includes.
++//
++
++#include "base/xdr_ext.h"
++
++#include <errno.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/socket.h>
++
++#include "aerospike/as_atomic.h"
++#include "citrusleaf/alloc.h"
++#include "citrusleaf/cf_clock.h"
++#include "citrusleaf/cf_digest.h"
++
++#include "cf_mutex.h"
++#include "cf_thread.h"
++#include "log.h"
++#include "socket.h"
++
++#include "base/cfg.h"
++#include "base/datamodel.h"
++#include "base/index.h"
++#include "base/proto.h"
++#include "base/transaction.h"
++#include "fabric/partition.h"
++#include "storage/storage.h"
++#include "transaction/rw_utils.h"
++
++//==========================================================
++// Typedefs & constants.
++//
++
++// Entries per namespace (28 bytes each). Override with the environment
++// variable CE_XDR_RING_ENTRIES. When aerospike-ce-xdr falls further behind than this, it
++// recovers by an LST scan instead of the ring.
++#define RING_DEFAULT_CAPACITY (4UL << 20)
++#define RING_MIN_CAPACITY (1UL << 10)
++#define MAX_PULL 50000
++#define MAX_READ_META 2000
++#define MAX_SCAN_DIGESTS 200000
++
++typedef struct ring_entry_s {
++	cf_digest keyd;
++	uint64_t lut;
++} __attribute__((__packed__)) ring_entry;
++
++typedef struct xdr_ring_s {
++	cf_mutex lock;
++	ring_entry* entries;
++	uint64_t next_seq; // seq of next entry to be written
++	uint64_t lost_upto_lut; // max LUT of overwritten entries
++	uint64_t n_pushed;
++	uint64_t n_overwritten;
++} xdr_ring;
++
++typedef struct obuf_s {
++	uint8_t* buf;
++	size_t sz;
++	size_t cap;
++} obuf;
++
++typedef struct scan_ctx_s {
++	as_namespace* ns;
++	uint64_t since_lut;
++	cf_digest* digests;
++	uint32_t n;
++	uint32_t max;
++	bool tombstones_only; // tomb raider
++	uint64_t below_lut; // tomb raider
++	int16_t meta_set_id;
++} scan_ctx;
++
++//==========================================================
++// Globals.
++//
++
++__thread xdr_ext_write_ctx g_xdr_wctx;
++
++static xdr_ring g_rings[AS_NAMESPACE_SZ];
++static uint64_t g_safe_lut[AS_NAMESPACE_SZ];
++static uint64_t g_epoch;
++static uint64_t g_ring_capacity = RING_DEFAULT_CAPACITY;
++static uint64_t g_n_raided[AS_NAMESPACE_SZ];
++static uint64_t g_n_requests;
++
++//==========================================================
++// Forward declarations.
++//
++
++static void ring_push(as_namespace* ns, const cf_digest* keyd, uint64_t lut);
++static void* run_tomb_raider(void* udata);
++static void raid_namespace(as_namespace* ns);
++
++//==========================================================
++// Inlines & macros.
++//
++
++static inline void
++ob_reserve(obuf* ob, size_t add)
++{
++	if (ob->sz + add > ob->cap) {
++		size_t cap = ob->cap == 0 ? 64 * 1024 : ob->cap;
++
++		while (cap < ob->sz + add) {
++			cap *= 2;
++		}
++
++		ob->buf = cf_realloc(ob->buf, cap);
++		ob->cap = cap;
++	}
++}
++
++static inline void
++ob_put(obuf* ob, const void* p, size_t n)
++{
++	ob_reserve(ob, n);
++	memcpy(ob->buf + ob->sz, p, n);
++	ob->sz += n;
++}
++
++static inline void ob_u8(obuf* ob, uint8_t v) { ob_put(ob, &v, 1); }
++static inline void ob_u16(obuf* ob, uint16_t v) { ob_put(ob, &v, 2); }
++static inline void ob_u32(obuf* ob, uint32_t v) { ob_put(ob, &v, 4); }
++static inline void ob_u64(obuf* ob, uint64_t v) { ob_put(ob, &v, 8); }
++
++typedef struct ibuf_s {
++	const uint8_t* p;
++	const uint8_t* end;
++	bool ok;
++} ibuf;
++
++static inline bool
++ib_get(ibuf* ib, void* out, size_t n)
++{
++	if (! ib->ok || ib->p + n > ib->end) {
++		ib->ok = false;
++		memset(out, 0, n);
++		return false;
++	}
++
++	memcpy(out, ib->p, n);
++	ib->p += n;
++
++	return true;
++}
++
++static inline uint32_t
++ib_u32(ibuf* ib)
++{
++	uint32_t v;
++	ib_get(ib, &v, 4);
++	return v;
++}
++
++static inline uint64_t
++ib_u64(ibuf* ib)
++{
++	uint64_t v;
++	ib_get(ib, &v, 8);
++	return v;
++}
++
++//==========================================================
++// Public API - namespace & bin helpers.
++//
++
++bool
++xdr_ext_ns_enabled(const as_namespace* ns)
++{
++	return ns != NULL && ns->conflict_resolve_writes;
++}
++
++uint8_t
++xdr_ext_local_src_id(void)
++{
++	return g_config.xdr_cfg.src_id;
++}
++
++uint64_t
++xdr_ext_bin_lut(const as_bin* b, const as_record* r)
++{
++	return b->lut != 0 ? b->lut : r->last_update_time;
++}
++
++uint8_t
++xdr_ext_bin_src(const as_bin* b)
++{
++	return b->src_id != 0 ? b->src_id : xdr_ext_local_src_id();
++}
++
++bool
++xdr_ext_is_floor_bin(const as_bin* b)
++{
++	return strcmp(b->name, XDR_FLOOR_BIN_NAME) == 0;
++}
++
++uint64_t
++xdr_ext_safe_lut(const as_namespace* ns)
++{
++	return as_load_uint64(&g_safe_lut[ns->ix]);
++}
++
++void
++xdr_ext_tombstone_all(as_storage_rd* rd)
++{
++	for (uint16_t i = 0; i < rd->n_bins; i++) {
++		as_bin* b = &rd->bins[i];
++
++		as_bin_set_tombstone(b);
++		b->lut = 0; // stamped with the new record LUT
++		b->src_id = 0;
++	}
++
++	as_bin* floor = as_bin_get_or_create(rd, XDR_FLOOR_BIN_NAME);
++
++	as_bin_set_tombstone(floor);
++	floor->lut = 0;
++	floor->src_id = 0;
++}
++
++void
++xdr_ext_apply_floor(as_storage_rd* rd)
++{
++	as_record* r = rd->r;
++	as_bin* floor = as_bin_get(rd, XDR_FLOOR_BIN_NAME);
++
++	if (floor != NULL) {
++		if (as_bin_is_live(floor)) {
++			as_bin_set_tombstone(floor); // reserved name - never live
++		}
++
++		uint64_t f_lut = xdr_ext_bin_lut(floor, r);
++		uint8_t f_src = xdr_ext_bin_src(floor);
++
++		for (uint16_t i = 0; i < rd->n_bins; i++) {
++			as_bin* b = &rd->bins[i];
++
++			if (b == floor || ! as_bin_is_live(b)) {
++				continue;
++			}
++
++			if (xdr_stamp_cmp(xdr_ext_bin_lut(b, r), xdr_ext_bin_src(b), f_lut,
++					f_src) < 0) {
++				as_bin_set_tombstone(b);
++				b->lut = f_lut;
++				b->src_id = f_src == xdr_ext_local_src_id() ? 0 : f_src;
++			}
++		}
++	}
++
++	// Collect tombstones every DC has seen in both directions.
++	uint64_t safe = xdr_ext_safe_lut(rd->ns);
++
++	if (safe == 0) {
++		return;
++	}
++
++	for (uint16_t i = 0; i < rd->n_bins; ) {
++		as_bin* b = &rd->bins[i];
++
++		if (as_bin_is_tombstone(b) && xdr_ext_bin_lut(b, r) < safe) {
++			as_bin_remove(rd, i);
++			continue;
++		}
++
++		i++;
++	}
++}
++
++//==========================================================
++// Public API - lifecycle.
++//
++
++void
++xdr_ext_validate_config(void)
++{
++	for (uint32_t ix = 0; ix < g_config.n_namespaces; ix++) {
++		as_namespace* ns = g_config.namespaces[ix];
++
++		if (! ns->conflict_resolve_writes) {
++			continue;
++		}
++
++		if (g_config.xdr_cfg.src_id == 0) {
++			cf_crash_nostack(AS_XDR, "{%s} conflict-resolve-writes requires xdr { src-id } (1-255)",
++					ns->name);
++		}
++
++		// Eviction triggers (evict-tenths-pct is only the amount per cycle).
++		if (ns->evict_indexes_memory_pct != 0 ||
++				ns->storage_evict_used_pct != 0) {
++			cf_crash_nostack(AS_XDR, "{%s} eviction is not allowed in an XDR (conflict-resolve-writes) namespace",
++					ns->name);
++		}
++
++		cf_info(AS_XDR, "{%s} CE XDR enabled - src-id %u", ns->name,
++				g_config.xdr_cfg.src_id);
++	}
++}
++
++void
++xdr_ext_init(void)
++{
++	g_epoch = cf_getns() ^ ((uint64_t)getpid() << 32);
++
++	const char* env = getenv("CE_XDR_RING_ENTRIES");
++
++	if (env != NULL) {
++		uint64_t n = strtoull(env, NULL, 10);
++
++		g_ring_capacity = n < RING_MIN_CAPACITY ? RING_MIN_CAPACITY : n;
++	}
++
++	for (uint32_t ix = 0; ix < g_config.n_namespaces; ix++) {
++		as_namespace* ns = g_config.namespaces[ix];
++		xdr_ring* ring = &g_rings[ns->ix];
++
++		cf_mutex_init(&ring->lock);
++
++		if (xdr_ext_ns_enabled(ns)) {
++			ring->entries = cf_malloc(sizeof(ring_entry) * g_ring_capacity);
++			cf_info(AS_XDR, "{%s} change ring %lu entries (%lu MiB)", ns->name,
++					g_ring_capacity,
++					(sizeof(ring_entry) * g_ring_capacity) >> 20);
++		}
++	}
++
++	xdr_ext_validate_config();
++}
++
++void
++xdr_ext_start(void)
++{
++	cf_thread_create_detached(run_tomb_raider, NULL);
++}
++
++//==========================================================
++// Public API - feed.
++//
++
++void
++xdr_ext_submit(const as_namespace* ns, const cf_digest* keyd, uint64_t lut,
++		uint16_t set_id)
++{
++	if (! xdr_ext_ns_enabled(ns)) {
++		return;
++	}
++
++	if (set_id != INVALID_SET_ID) {
++		const char* set_name = as_namespace_get_set_name(ns, set_id);
++
++		if (set_name != NULL && strcmp(set_name, XDR_META_SET_NAME) == 0) {
++			return;
++		}
++	}
++
++	ring_push((as_namespace*)ns, keyd, lut);
++}
++
++static void
++ring_push(as_namespace* ns, const cf_digest* keyd, uint64_t lut)
++{
++	xdr_ring* ring = &g_rings[ns->ix];
++
++	if (ring->entries == NULL) {
++		return;
++	}
++
++	cf_mutex_lock(&ring->lock);
++
++	uint64_t seq = ring->next_seq++;
++	ring_entry* e = &ring->entries[seq % g_ring_capacity];
++
++	if (seq >= g_ring_capacity) {
++		if (e->lut > ring->lost_upto_lut) {
++			ring->lost_upto_lut = e->lut;
++		}
++
++		ring->n_overwritten++;
++	}
++
++	e->keyd = *keyd;
++	e->lut = lut;
++	ring->n_pushed++;
++
++	cf_mutex_unlock(&ring->lock);
++}
++
++//==========================================================
++// Local helpers - type-5 commands.
++//
++
++static void
++cmd_pull(as_namespace* ns, ibuf* ib, obuf* ob)
++{
++	uint64_t from_seq = ib_u64(ib);
++	uint32_t max = ib_u32(ib);
++
++	if (max == 0 || max > MAX_PULL) {
++		max = MAX_PULL;
++	}
++
++	xdr_ring* ring = &g_rings[ns->ix];
++
++	cf_mutex_lock(&ring->lock);
++
++	uint64_t next = ring->next_seq;
++	uint64_t oldest = next > g_ring_capacity ? next - g_ring_capacity : 0;
++	uint64_t start = from_seq < oldest ? oldest : from_seq;
++
++	if (start > next) {
++		start = next; // daemon ahead of us - server restarted (epoch differs)
++	}
++
++	uint64_t end = start + max < next ? start + max : next;
++
++	ob_u8(ob, AS_OK);
++	ob_u64(ob, g_epoch);
++	ob_u64(ob, oldest);
++	ob_u64(ob, start);
++	ob_u64(ob, end);
++	ob_u64(ob, ring->lost_upto_lut);
++	ob_u32(ob, (uint32_t)(end - start));
++
++	ob_reserve(ob, (end - start) * sizeof(ring_entry));
++
++	for (uint64_t s = start; s < end; s++) {
++		ob_put(ob, &ring->entries[s % g_ring_capacity], sizeof(ring_entry));
++	}
++
++	cf_mutex_unlock(&ring->lock);
++}
++
++static void
++put_record_meta(as_namespace* ns, const cf_digest* keyd, obuf* ob)
++{
++	uint32_t pid = as_partition_getid(keyd);
++	as_partition_reservation rsv;
++
++	as_partition_reserve(ns, pid, &rsv);
++
++	as_index_ref r_ref;
++
++	if (as_record_get(rsv.tree, keyd, &r_ref) != 0) {
++		as_partition_release(&rsv);
++		ob_u8(ob, 0);
++		return;
++	}
++
++	as_record* r = r_ref.r;
++
++	as_storage_rd rd;
++	as_storage_record_open(ns, r, &rd);
++
++	as_bin stack_bins[RECORD_MAX_BINS];
++
++	if (as_storage_rd_load_bins(&rd, stack_bins) < 0) {
++		as_storage_record_close(&rd);
++		as_record_done(&r_ref, ns);
++		as_partition_release(&rsv);
++		ob_u8(ob, 2); // error
++		return;
++	}
++
++	ob_u8(ob, 1);
++	ob_u64(ob, r->last_update_time);
++	ob_u32(ob, r->void_time);
++	ob_u16(ob, r->generation);
++
++	uint8_t flags = 0;
++
++	if (r->tombstone == 1) {
++		flags |= 0x01;
++	}
++
++	if (r->xdr_write == 1) {
++		flags |= 0x02;
++	}
++
++	ob_u8(ob, flags);
++
++	const char* set_name = as_index_get_set_name(r, ns);
++	size_t set_len = set_name != NULL ? strlen(set_name) : 0;
++
++	ob_u8(ob, (uint8_t)set_len);
++	ob_put(ob, set_name, set_len);
++
++	if (as_storage_rd_load_key(&rd)) {
++		ob_u32(ob, rd.key_size);
++		ob_put(ob, rd.key, rd.key_size);
++	}
++	else {
++		ob_u32(ob, 0);
++	}
++
++	ob_u16(ob, rd.n_bins);
++
++	for (uint16_t i = 0; i < rd.n_bins; i++) {
++		as_bin* b = &rd.bins[i];
++		size_t name_len = strlen(b->name);
++		bool is_tomb = as_bin_is_tombstone(b);
++
++		ob_u8(ob, (uint8_t)name_len);
++		ob_put(ob, b->name, name_len);
++		ob_u64(ob, xdr_ext_bin_lut(b, r));
++		ob_u8(ob, xdr_ext_bin_src(b));
++		ob_u8(ob, is_tomb ? 0x01 : 0x00);
++
++		if (is_tomb) {
++			ob_u8(ob, AS_PARTICLE_TYPE_NULL);
++			ob_u32(ob, 0);
++			continue;
++		}
++
++		uint32_t value_sz = as_bin_particle_client_value_size(b);
++
++		// Build a wire op in place to reuse the client serializers.
++		ob_reserve(ob, 1 + 4 + sizeof(as_msg_op) + value_sz);
++
++		size_t type_at = ob->sz;
++
++		ob_u8(ob, 0); // particle type - filled below
++		ob_u32(ob, value_sz);
++
++		as_msg_op* op = (as_msg_op*)(ob->buf + ob->sz);
++
++		memset(op, 0, sizeof(as_msg_op));
++		op->op_sz = (uint32_t)OP_FIXED_SZ;
++
++		uint32_t written = as_bin_particle_to_client(b, op);
++		uint8_t ptype = op->particle_type;
++
++		// Move value bytes down over the scratch op header.
++		memmove(ob->buf + ob->sz, (uint8_t*)op + sizeof(as_msg_op), written);
++		ob->buf[type_at] = ptype;
++		ob->sz += written;
++
++		cf_assert(written == value_sz, AS_XDR, "value size mismatch %u %u",
++				written, value_sz);
++	}
++
++	as_storage_record_close(&rd);
++	as_record_done(&r_ref, ns);
++	as_partition_release(&rsv);
++}
++
++static void
++cmd_read_meta(as_namespace* ns, ibuf* ib, obuf* ob)
++{
++	uint32_t n = ib_u32(ib);
++
++	if (! ib->ok || n > MAX_READ_META) {
++		ob_u8(ob, AS_ERR_PARAMETER);
++		return;
++	}
++
++	ob_u8(ob, AS_OK);
++	ob_u32(ob, n);
++
++	for (uint32_t i = 0; i < n; i++) {
++		cf_digest keyd;
++
++		if (! ib_get(ib, &keyd, sizeof(keyd))) {
++			break;
++		}
++
++		ob_put(ob, &keyd, sizeof(keyd));
++		put_record_meta(ns, &keyd, ob);
++	}
++}
++
++static bool
++scan_reduce_cb(as_index_ref* r_ref, void* udata)
++{
++	scan_ctx* ctx = (scan_ctx*)udata;
++	as_record* r = r_ref->r;
++
++	bool take;
++
++	if (ctx->tombstones_only) {
++		take = r->tombstone == 1 && r->last_update_time < ctx->below_lut;
++	}
++	else {
++		take = r->last_update_time > ctx->since_lut &&
++				(ctx->meta_set_id < 0 ||
++						as_index_get_set_id(r) != (uint16_t)ctx->meta_set_id);
++	}
++
++	if (take && ctx->n < ctx->max) {
++		ctx->digests[ctx->n++] = r->keyd;
++	}
++
++	as_record_done(r_ref, ctx->ns);
++
++	return ctx->n < ctx->max;
++}
++
++static int16_t
++meta_set_id(as_namespace* ns)
++{
++	uint16_t set_id = as_namespace_get_set_id(ns, XDR_META_SET_NAME);
++
++	return set_id == INVALID_SET_ID ? -1 : (int16_t)set_id;
++}
++
++static void
++cmd_scan(as_namespace* ns, ibuf* ib, obuf* ob)
++{
++	uint32_t pid_begin = ib_u32(ib);
++	uint32_t pid_end = ib_u32(ib);
++	uint64_t since_lut = ib_u64(ib);
++
++	if (! ib->ok || pid_begin >= pid_end || pid_end > AS_PARTITIONS) {
++		ob_u8(ob, AS_ERR_PARAMETER);
++		return;
++	}
++
++	ob_u8(ob, AS_OK);
++	ob_u32(ob, pid_end - pid_begin);
++
++	scan_ctx ctx = {
++			.ns = ns,
++			.since_lut = since_lut,
++			.digests = cf_malloc(sizeof(cf_digest) * MAX_SCAN_DIGESTS),
++			.max = MAX_SCAN_DIGESTS,
++			.meta_set_id = meta_set_id(ns)
++	};
++
++	for (uint32_t pid = pid_begin; pid < pid_end; pid++) {
++		as_partition_reservation rsv;
++
++		as_partition_reserve(ns, pid, &rsv);
++
++		ctx.n = 0;
++		as_index_reduce(rsv.tree, scan_reduce_cb, &ctx);
++
++		as_partition_release(&rsv);
++
++		ob_u32(ob, pid);
++		ob_u8(ob, ctx.n < ctx.max ? 1 : 0); // complete?
++		ob_u32(ob, ctx.n);
++		ob_put(ob, ctx.digests, sizeof(cf_digest) * ctx.n);
++	}
++
++	cf_free(ctx.digests);
++}
++
++static void
++cmd_set_safe_lut(as_namespace* ns, ibuf* ib, obuf* ob)
++{
++	uint64_t safe = ib_u64(ib);
++
++	if (! ib->ok) {
++		ob_u8(ob, AS_ERR_PARAMETER);
++		return;
++	}
++
++	uint64_t old = as_load_uint64(&g_safe_lut[ns->ix]);
++
++	if (safe > old) {
++		as_store_uint64(&g_safe_lut[ns->ix], safe);
++	}
++
++	ob_u8(ob, AS_OK);
++	ob_u64(ob, as_load_uint64(&g_safe_lut[ns->ix]));
++}
++
++static void
++cmd_status(as_namespace* ns, obuf* ob)
++{
++	xdr_ring* ring = &g_rings[ns->ix];
++
++	cf_mutex_lock(&ring->lock);
++
++	uint64_t next = ring->next_seq;
++	uint64_t lost = ring->lost_upto_lut;
++	uint64_t n_over = ring->n_overwritten;
++
++	cf_mutex_unlock(&ring->lock);
++
++	ob_u8(ob, AS_OK);
++	ob_u64(ob, g_epoch);
++	ob_u64(ob, next);
++	ob_u64(ob, lost);
++	ob_u64(ob, n_over);
++	ob_u8(ob, xdr_ext_local_src_id());
++	ob_u64(ob, as_load_uint64(&g_safe_lut[ns->ix]));
++	ob_u64(ob, as_load_uint64(&ns->n_tombstones));
++	ob_u64(ob, as_load_uint64(&g_n_raided[ns->ix]));
++	ob_u64(ob, cf_clepoch_milliseconds());
++	ob_u64(ob, as_load_uint64(&ns->n_objects));
++}
++
++static bool
++is_loopback(const char* client)
++{
++	return strncmp(client, "127.", 4) == 0 || strncmp(client, "[::1]", 5) == 0 ||
++			strncmp(client, "::1", 3) == 0;
++}
++
++void
++xdr_ext_handle_request(as_transaction* tr)
++{
++	cl_msg* msgp = tr->msgp;
++	as_file_handle* fd_h = tr->from.proto_fd_h;
++
++	if (tr->origin != FROM_CLIENT || fd_h == NULL) {
++		cf_free(msgp);
++		return;
++	}
++
++	if (! is_loopback(fd_h->client)) {
++		cf_warning(AS_XDR, "rejecting XDR control request from non-loopback %s",
++				fd_h->client);
++		cf_free(msgp);
++		as_end_of_transaction_force_close(fd_h);
++		return;
++	}
++
++	as_incr_uint64(&g_n_requests);
++
++	as_msg* m = &msgp->msg;
++	as_msg_field* nf = as_msg_field_get(m, AS_MSG_FIELD_TYPE_NAMESPACE);
++	as_msg_field* cf = as_msg_field_get(m, AS_MSG_FIELD_TYPE_XDR_CMD);
++	as_namespace* ns = nf != NULL ? as_namespace_get_bymsgfield(nf) : NULL;
++
++	obuf ob = { 0 };
++
++	ob_reserve(&ob, sizeof(as_proto));
++	ob.sz = sizeof(as_proto);
++
++	if (ns == NULL || cf == NULL || as_msg_field_get_value_sz(cf) < 1 ||
++			! xdr_ext_ns_enabled(ns)) {
++		ob_u8(&ob, AS_ERR_NAMESPACE);
++	}
++	else {
++		ibuf ib = {
++				.p = cf->data + 1,
++				.end = cf->data + as_msg_field_get_value_sz(cf),
++				.ok = true
++		};
++
++		switch (cf->data[0]) {
++		case XDR_CMD_PULL:
++			cmd_pull(ns, &ib, &ob);
++			break;
++		case XDR_CMD_READ_META:
++			cmd_read_meta(ns, &ib, &ob);
++			break;
++		case XDR_CMD_SCAN:
++			cmd_scan(ns, &ib, &ob);
++			break;
++		case XDR_CMD_SET_SAFE_LUT:
++			cmd_set_safe_lut(ns, &ib, &ob);
++			break;
++		case XDR_CMD_STATUS:
++			cmd_status(ns, &ob);
++			break;
++		default:
++			ob_u8(&ob, AS_ERR_PARAMETER);
++			break;
++		}
++	}
++
++	as_proto* proto = (as_proto*)ob.buf;
++
++	proto->version = PROTO_VERSION;
++	proto->type = PROTO_TYPE_INTERNAL_XDR;
++	proto->sz = ob.sz - sizeof(as_proto);
++	as_proto_swap(proto);
++
++	cf_free(msgp);
++
++	if (cf_socket_send_all(&fd_h->sock, ob.buf, ob.sz, MSG_NOSIGNAL,
++			CF_SOCKET_TIMEOUT) < 0) {
++		cf_free(ob.buf);
++		as_end_of_transaction_force_close(fd_h);
++		return;
++	}
++
++	cf_free(ob.buf);
++	as_end_of_transaction_ok(fd_h);
++}
++
++//==========================================================
++// Local helpers - tomb raider.
++//
++
++static void*
++run_tomb_raider(void* udata)
++{
++	(void)udata;
++
++	uint64_t last_ms[AS_NAMESPACE_SZ] = { 0 };
++
++	while (true) {
++		sleep(1);
++
++		uint64_t now = cf_getms();
++
++		for (uint32_t ix = 0; ix < g_config.n_namespaces; ix++) {
++			as_namespace* ns = g_config.namespaces[ix];
++
++			if (! xdr_ext_ns_enabled(ns)) {
++				continue;
++			}
++
++			uint64_t period_ms = (uint64_t)ns->xdr_tomb_raider_period * 1000;
++
++			if (now - last_ms[ix] < period_ms) {
++				continue;
++			}
++
++			last_ms[ix] = now;
++			raid_namespace(ns);
++		}
++	}
++
++	return NULL;
++}
++
++static void
++raid_namespace(as_namespace* ns)
++{
++	uint64_t safe = xdr_ext_safe_lut(ns);
++
++	if (safe == 0) {
++		return; // aerospike-ce-xdr hasn't published a safe point yet - keep everything
++	}
++
++	scan_ctx ctx = {
++			.ns = ns,
++			.digests = cf_malloc(sizeof(cf_digest) * 4096),
++			.max = 4096,
++			.tombstones_only = true,
++			.below_lut = safe,
++			.meta_set_id = -1
++	};
++
++	uint64_t n_raided = 0;
++
++	for (uint32_t pid = 0; pid < AS_PARTITIONS; pid++) {
++		as_partition_reservation rsv;
++
++		as_partition_reserve(ns, pid, &rsv);
++
++		ctx.n = 0;
++		as_index_reduce(rsv.tree, scan_reduce_cb, &ctx);
++
++		for (uint32_t i = 0; i < ctx.n; i++) {
++			as_index_ref r_ref;
++
++			if (as_record_get(rsv.tree, &ctx.digests[i], &r_ref) != 0) {
++				continue;
++			}
++
++			as_record* r = r_ref.r;
++
++			if (r->tombstone == 0 || r->last_update_time >= safe) {
++				as_record_done(&r_ref, ns);
++				continue;
++			}
++
++			if (ns->storage_type != AS_STORAGE_ENGINE_SSD) {
++				remove_from_sindex(ns, &r_ref);
++			}
++
++			as_index_delete(rsv.tree, &r->keyd);
++			as_record_done(&r_ref, ns);
++			n_raided++;
++		}
++
++		as_partition_release(&rsv);
++	}
++
++	cf_free(ctx.digests);
++
++	if (n_raided != 0) {
++		as_add_uint64(&g_n_raided[ns->ix], (int64_t)n_raided);
++		cf_info(AS_XDR, "{%s} tomb raider removed %lu bin cemeteries (safe-lut %lu)",
++				ns->name, n_raided, safe);
++	}
++}
+diff --git a/as/src/storage/flat_ce.c b/as/src/storage/flat_ce.c
+index 243e9a2c..3b6b77fa 100644
+--- a/as/src/storage/flat_ce.c
++++ b/as/src/storage/flat_ce.c
+@@ -33,6 +33,7 @@
+ #include "log.h"
+ 
+ #include "base/datamodel.h"
++#include "base/index.h"
+ #include "storage/storage.h"
+ 
+ //==========================================================
+@@ -105,6 +106,10 @@ void
+ set_remote_record_xdr_flags(const as_flat_record* flat,
+ 		const as_flat_extra_flags* extra_flags, as_remote_record* rr)
+ {
++	rr->xdr_write = flat->xdr_write == 1;
++	rr->xdr_tombstone = extra_flags->xdr_tombstone == 1;
++	rr->xdr_nsup_tombstone = extra_flags->xdr_nsup_tombstone == 1;
++	rr->xdr_bin_cemetery = extra_flags->xdr_bin_cemetery == 1;
+ }
+ 
+ void
+@@ -115,15 +120,16 @@ set_remote_record_mrt_flags(const as_flat_opt_meta* opt_meta, as_remote_record*
+ void
+ set_flat_xdr_state(const as_record* r, as_flat_record* flat)
+ {
+-	// Don't store junk bit - may upgrade to EE, or downgrade -> 4.9 -> 4.8-.
+-	flat->xdr_write = 0;
++	flat->xdr_write = r->xdr_write;
+ }
+ 
+ as_flat_extra_flags
+ get_flat_extra_flags(const as_storage_rd* rd)
+ {
+-	// So far all extra flags are enterprise-only.
+-	return (as_flat_extra_flags){ 0 };
++	// CE XDR - bin cemetery state must survive replication & migration.
++	return (as_flat_extra_flags){
++		.xdr_bin_cemetery = rd->r->xdr_bin_cemetery
++	};
+ }
+ 
+ size_t
+@@ -171,12 +177,30 @@ unpack_bin_xdr_write(uint8_t flags, as_bin* b)
+ const uint8_t*
+ unpack_bin_src_id(uint8_t flags, const uint8_t* at, const uint8_t* end, as_bin* b)
+ {
++	if ((flags & BIN_HAS_SRC_ID) != 0) {
++		if (at >= end) {
++			cf_warning(AS_FLAT, "incomplete flat bin src-id");
++			return NULL;
++		}
++
++		b->src_id = *at++;
++	}
++
+ 	return at;
+ }
+ 
+ const uint8_t*
+ skip_bin_src_id(uint8_t flags, const uint8_t* at, const uint8_t* end)
+ {
++	if ((flags & BIN_HAS_SRC_ID) != 0) {
++		if (at >= end) {
++			cf_warning(AS_FLAT, "incomplete flat bin src-id");
++			return NULL;
++		}
++
++		at++;
++	}
++
+ 	return at;
+ }
+ 
+@@ -188,11 +212,18 @@ flatten_bin_xdr_write(const as_bin* b, uint8_t* flags)
+ uint32_t
+ bin_src_id_flat_size(const as_bin* b)
+ {
+-	return 0;
++	return b->src_id != 0 ? 1 : 0;
+ }
+ 
+ uint32_t
+ flatten_bin_src_id(const as_bin* b, uint8_t* flags, uint8_t* at)
+ {
+-	return 0;
++	if (b->src_id == 0) {
++		return 0;
++	}
++
++	*flags |= BIN_HAS_SRC_ID;
++	*at = b->src_id;
++
++	return 1;
+ }
+diff --git a/as/src/transaction/delete_ce.c b/as/src/transaction/delete_ce.c
+index e0b92146..cf4497c0 100644
+--- a/as/src/transaction/delete_ce.c
++++ b/as/src/transaction/delete_ce.c
+@@ -28,11 +28,14 @@
+ 
+ #include <stdbool.h>
+ 
++#include "log.h"
++
+ #include "base/datamodel.h"
+ #include "base/index.h"
+ #include "base/proto.h"
+ #include "base/set_index.h"
+ #include "base/transaction.h"
++#include "base/xdr_ext.h"
+ #include "fabric/partition.h"
+ #include "transaction/rw_request.h"
+ #include "transaction/rw_utils.h"
+@@ -50,6 +53,15 @@ delete_storage_overloaded(as_transaction* tr)
+ transaction_status
+ delete_master(as_transaction* tr, rw_request* rw)
+ {
++	if (xdr_ext_ns_enabled(tr->rsv.ns)) {
++		// Deletes in XDR namespaces must leave a bin cemetery - only single
++		// record deletes are converted to writes (see convert_to_write()).
++		cf_ticker_warning(AS_RW, "{%s} batch/internal delete not supported in XDR namespace - use single-record delete",
++				tr->rsv.ns->name);
++		tr->result_code = AS_ERR_FORBIDDEN;
++		return TRANS_DONE;
++	}
++
+ 	as_index_ref r_ref;
+ 
+ 	if (as_record_get(tr->rsv.tree, &tr->keyd, &r_ref) != 0) {
+diff --git a/as/src/transaction/read_touch.c b/as/src/transaction/read_touch.c
+index 24e299eb..ee248b07 100644
+--- a/as/src/transaction/read_touch.c
++++ b/as/src/transaction/read_touch.c
+@@ -455,6 +455,9 @@ read_touch_master(rw_request* rw, as_transaction* tr)
+ 		return TRANS_DONE;
+ 	}
+ 
++	// CE XDR - pin implicit bin LUTs before the record LUT moves.
++	prepare_bin_metadata(tr, &rd);
++
+ 	uint64_t old_last_update_time = r->last_update_time;
+ 	uint16_t old_generation = r->generation; // includes regime!
+ 	uint32_t old_void_time = r->void_time;
+diff --git a/as/src/transaction/rw_utils_ce.c b/as/src/transaction/rw_utils_ce.c
+index c9eea9b9..7399d59e 100644
+--- a/as/src/transaction/rw_utils_ce.c
++++ b/as/src/transaction/rw_utils_ce.c
+@@ -29,6 +29,10 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <string.h>
++
++#include "aerospike/as_atomic.h"
++#include "citrusleaf/cf_clock.h"
+ 
+ #include "log.h"
+ #include "msg.h"
+@@ -37,6 +41,7 @@
+ #include "base/index.h"
+ #include "base/proto.h"
+ #include "base/transaction.h"
++#include "base/xdr_ext.h"
+ #include "storage/storage.h"
+ #include "transaction/rw_request.h"
+ 
+@@ -44,10 +49,63 @@
+ // Public API.
+ //
+ 
++// In XDR-enabled namespaces a client delete becomes a "delete all bins" write,
++// which leaves a bin cemetery (all bins tombstoned plus a delete floor) that is
++// replicated, shipped by aerospike-ce-xdr and later collected by the tomb raider.
+ bool
+ convert_to_write(as_transaction* tr, cl_msg** p_msgp)
+ {
+-	return false;
++	if (! xdr_ext_ns_enabled(tr->rsv.ns)) {
++		return false;
++	}
++
++	if (tr->origin != FROM_CLIENT && tr->origin != FROM_PROXY) {
++		return false; // batch etc. share the message - handled in delete_master
++	}
++
++	cl_msg* old_msgp = *p_msgp;
++	as_msg* m = &old_msgp->msg;
++
++	// Fields are already swapped to host order - measure them.
++	uint8_t* p = m->data;
++
++	for (uint16_t n = 0; n < m->n_fields; n++) {
++		p = as_msg_field_skip((as_msg_field*)p);
++	}
++
++	size_t fields_sz = (size_t)(p - m->data);
++	size_t body_sz = sizeof(as_msg) + fields_sz + sizeof(as_msg_op);
++
++	cl_msg* new_msgp = cf_malloc(sizeof(as_proto) + body_sz);
++
++	new_msgp->proto = old_msgp->proto;
++	new_msgp->proto.type = PROTO_TYPE_AS_MSG;
++	new_msgp->proto.sz = body_sz;
++
++	memcpy(&new_msgp->msg, m, sizeof(as_msg) + fields_sz);
++
++	as_msg* nm = &new_msgp->msg;
++
++	nm->info2 &= (uint8_t)~(AS_MSG_INFO2_DELETE | AS_MSG_INFO2_DURABLE_DELETE);
++	nm->info2 |= AS_MSG_INFO2_WRITE;
++	nm->info3 &= (uint8_t)~(AS_MSG_INFO3_CREATE_OR_REPLACE |
++			AS_MSG_INFO3_REPLACE_ONLY);
++	nm->record_ttl = TTL_DONT_UPDATE;
++	nm->n_ops = 1;
++
++	as_msg_op* op = (as_msg_op*)(nm->data + fields_sz);
++
++	memset(op, 0, sizeof(as_msg_op));
++	op->op_sz = (uint32_t)OP_FIXED_SZ;
++	op->op = AS_MSG_OP_DELETE_ALL;
++	op->particle_type = AS_PARTICLE_TYPE_NULL;
++
++	tr->msgp = new_msgp;
++	*p_msgp = new_msgp;
++
++	cf_free(old_msgp);
++
++	return true;
+ }
+ 
+ void
+@@ -64,7 +122,8 @@ destroy_batch_extra_msgps(void* extra_msgps)
+ int
+ validate_delete_durability(as_transaction* tr)
+ {
+-	if (as_transaction_is_durable_delete(tr)) {
++	if (as_transaction_is_durable_delete(tr) &&
++			! xdr_ext_ns_enabled(tr->rsv.ns)) {
+ 		cf_warning(AS_RW, "durable delete is an enterprise feature");
+ 		return AS_ERR_ENTERPRISE_ONLY;
+ 	}
+@@ -86,7 +145,9 @@ will_replicate(as_record* r, as_namespace* ns)
+ bool
+ write_is_full_drop(const as_transaction* tr)
+ {
+-	return IS_DROP(tr);
++	// XDR namespaces never fully drop on write - deletes leave a bin cemetery,
++	// which must be submitted to the XDR ring.
++	return IS_DROP(tr) && ! xdr_ext_ns_enabled(tr->rsv.ns);
+ }
+ 
+ bool
+@@ -137,8 +198,15 @@ void
+ prepare_bin_metadata(const as_transaction* tr, as_storage_rd* rd)
+ {
+ 	as_record* r = rd->r;
++	bool enabled = xdr_ext_ns_enabled(rd->ns);
+ 
+-	rd->bin_luts = false; // no usage with independent LUTs yet
++	g_xdr_wctx.enabled = enabled;
++	g_xdr_wctx.is_xdr = tr->msgp != NULL && as_transaction_is_xdr(tr);
++	g_xdr_wctx.old_lut = r->last_update_time;
++	g_xdr_wctx.old_void_time = r->void_time;
++	g_xdr_wctx.old_live = r->generation != 0 && as_record_is_live(r);
++
++	rd->bin_luts = enabled;
+ 
+ 	if (rd->bin_luts) {
+ 		for (uint32_t i = 0; i < rd->n_bins; i++) {
+@@ -150,12 +218,23 @@ prepare_bin_metadata(const as_transaction* tr, as_storage_rd* rd)
+ 			}
+ 		}
+ 
++		const as_msg* m = tr->msgp != NULL ? &tr->msgp->msg : NULL;
++
++		// A local record-level replace in an XDR namespace means "delete all
++		// existing bins, then write these" - tombstone and stamp the floor.
++		if (m != NULL && ! g_xdr_wctx.is_xdr && r->generation != 0 &&
++				((m->info3 & AS_MSG_INFO3_CREATE_OR_REPLACE) != 0 ||
++						(m->info3 & AS_MSG_INFO3_REPLACE_ONLY) != 0)) {
++			xdr_ext_tombstone_all(rd);
++		}
++
+ 		return;
+ 	}
+ 
+ 	// Remove all metadata.
+ 	for (uint32_t i = 0; i < rd->n_bins; i++) {
+ 		rd->bins[i].lut = 0;
++		rd->bins[i].src_id = 0;
+ 	}
+ }
+ 
+@@ -165,70 +244,264 @@ unwind_index_metadata(const as_record* old_r, as_record* r)
+ 	r->void_time = old_r->void_time;
+ 	r->last_update_time = old_r->last_update_time;
+ 	r->generation = old_r->generation;
++
++	// CE XDR - set_xdr_write() / transition_delete_metadata() may have run.
++	r->xdr_write = old_r->xdr_write;
++	r->tombstone = old_r->tombstone;
++	r->xdr_bin_cemetery = old_r->xdr_bin_cemetery;
+ }
+ 
++// Called right after advance_record_version().
+ void
+ set_xdr_write(const as_transaction* tr, as_record* r)
+ {
++	if (! xdr_ext_ns_enabled(tr->rsv.ns)) {
++		return;
++	}
++
++	if (! as_transaction_is_xdr(tr)) {
++		r->xdr_write = 0;
++		return;
++	}
++
++	r->xdr_write = 1;
++
++	const as_msg* m = &tr->msgp->msg;
++
++	// Record LUT must dominate every incoming bin stamp (HLC invariant).
++	uint64_t max_lut = 0;
++	as_msg_op* op = NULL;
++	uint16_t i = 0;
++
++	while ((op = as_msg_op_iterate((as_msg*)m, op, &i)) != NULL) {
++		if (op->has_lut == 1) {
++			uint64_t lut = xdr_stamp_lut(as_msg_op_get_lut(op));
++
++			if (lut > max_lut) {
++				max_lut = lut;
++			}
++		}
++	}
++
++	if (max_lut > r->last_update_time) {
++		r->last_update_time = max_lut;
++	}
++
++	// Void-time: last writer wins by record LUT (a write, touch or TTL change
++	// at the source bumps its record LUT). Equal LUTs, or no source LUT, fall
++	// back to max-merge (0 means never expire and dominates) - deterministic.
++	as_msg_field* f = as_msg_field_get(m, AS_MSG_FIELD_TYPE_XDR_VOID_TIME);
++	uint32_t f_sz = f != NULL ? as_msg_field_get_value_sz(f) : 0;
++
++	if (f_sz == sizeof(uint32_t) || f_sz == sizeof(uint32_t) + sizeof(uint64_t)) {
++		uint32_t in_vt = cf_swap_from_be32(*(uint32_t*)f->data);
++		uint64_t in_lut = f_sz == sizeof(uint32_t) ? 0 :
++				cf_swap_from_be64(*(uint64_t*)(f->data + sizeof(uint32_t)));
++		uint32_t old_vt = g_xdr_wctx.old_void_time;
++
++		if (! g_xdr_wctx.old_live || (in_lut != 0 &&
++				in_lut > g_xdr_wctx.old_lut)) {
++			r->void_time = in_vt;
++		}
++		else if (in_lut != 0 && in_lut < g_xdr_wctx.old_lut) {
++			r->void_time = old_vt;
++		}
++		else {
++			r->void_time = (in_vt == 0 || old_vt == 0) ?
++					0 : (in_vt > old_vt ? in_vt : old_vt);
++		}
++
++		if (in_lut > r->last_update_time) {
++			r->last_update_time = in_lut;
++		}
++	}
+ }
+ 
+ void
+ touch_bin_metadata(as_storage_rd* rd)
+ {
+-	if (rd->bin_luts) { // no usage with independent LUTs yet
+-		for (uint32_t i = 0; i < rd->n_bins; i++) {
+-			rd->bins[i].lut = 0;
+-		}
+-	}
++	// Touch changes record metadata only - bin stamps are untouched.
+ }
+ 
+ void
+ transition_delete_metadata(as_transaction* tr, as_record* r, bool is_delete,
+ 		bool is_bin_cemetery)
+ {
++	if (! xdr_ext_ns_enabled(tr->rsv.ns)) {
++		return;
++	}
++
++	if (is_delete && is_bin_cemetery) {
++		r->tombstone = 1;
++		r->xdr_bin_cemetery = 1;
++		r->void_time = 0; // cemeteries never expire - tomb raider collects
++	}
++	else {
++		r->tombstone = 0;
++		r->xdr_bin_cemetery = 0;
++	}
+ }
+ 
+ bool
+ forbid_resolve(const as_transaction* tr, const as_storage_rd* rd, uint64_t msg_lut)
+ {
++	if (! g_xdr_wctx.enabled || g_xdr_wctx.is_xdr) {
++		return false;
++	}
++
++	// Hard cap on clock skew - refuse local writes far "behind" a stamp that
++	// already arrived from another DC.
++	uint64_t max_bin_lut = 0;
++
++	for (uint16_t i = 0; i < rd->n_bins; i++) {
++		if (rd->bins[i].lut > max_bin_lut) {
++			max_bin_lut = rd->bins[i].lut;
++		}
++	}
++
++	uint64_t now = cf_clepoch_milliseconds();
++
++	if (max_bin_lut > now + XDR_MAX_SKEW_MS) {
++		cf_ticker_warning(AS_RW, "{%s} local write refused - existing bin LUT %lu ms ahead of clock",
++				rd->ns->name, max_bin_lut - now);
++		return true;
++	}
++
+ 	return false;
+ }
+ 
++static bool
++is_floor_name(const uint8_t* name, size_t len)
++{
++	return len == sizeof(XDR_FLOOR_BIN_NAME) - 1 &&
++			memcmp(name, XDR_FLOOR_BIN_NAME, len) == 0;
++}
++
++static void
++stamp_bin_from_op(as_bin* b, const as_msg_op* op)
++{
++	if (g_xdr_wctx.is_xdr && op->has_lut == 1) {
++		uint64_t stamp = as_msg_op_get_lut(op);
++		uint8_t src = xdr_stamp_src(stamp);
++
++		b->lut = xdr_stamp_lut(stamp);
++		b->src_id = src == xdr_ext_local_src_id() ? 0 : src;
++	}
++	// else - local write: lut 0 (= new record LUT), src 0 (= local).
++}
++
+ bool
+ resolve_bin(as_storage_rd* rd, const as_msg_op* op, uint64_t msg_lut,
+ 		uint16_t n_ops, uint16_t* n_won, int* result)
+ {
++	*result = AS_OK;
++
++	if (! g_xdr_wctx.enabled) {
++		return true;
++	}
++
++	if (! g_xdr_wctx.is_xdr) {
++		if (op->name_sz != 0 && is_floor_name(op->name, op->name_sz)) {
++			*result = AS_ERR_BIN_NAME; // reserved
++			return false;
++		}
++
++		return true; // local writes always win (HLC LUT)
++	}
++
++	if (op->op != AS_MSG_OP_WRITE || op->has_lut == 0) {
++		return true;
++	}
++
++	uint64_t stamp = as_msg_op_get_lut(op);
++	uint64_t in_lut = xdr_stamp_lut(stamp);
++	uint8_t in_src = xdr_stamp_src(stamp);
++
++	as_bin* b = as_bin_get_w_len(rd, op->name, op->name_sz);
++	// Existing bin - equal stamp means we already have this version.
++	int lose_at = 0;
++
++	if (b == NULL) {
++		// Absent bin - the delete floor (if any) is the competitor. Only bins
++		// strictly older than the floor are deleted (a replace writes its new
++		// bins with the same stamp as its floor).
++		b = as_bin_get(rd, XDR_FLOOR_BIN_NAME);
++		lose_at = -1;
++	}
++
++	if (b != NULL && xdr_stamp_cmp(in_lut, in_src, xdr_ext_bin_lut(b, rd->r),
++			xdr_ext_bin_src(b)) <= lose_at) {
++		if (--(*n_won) == 0) {
++			// Every bin lost - still apply if the (already merged) void-time
++			// moved, so a source touch / TTL change converges.
++			if (g_xdr_wctx.old_live &&
++					rd->r->void_time != g_xdr_wctx.old_void_time) {
++				*result = AS_OK;
++				return false;
++			}
++
++			*result = AS_ERR_LOST_CONFLICT;
++			as_incr_uint64(&rd->ns->n_fail_xdr_lost_conflict);
++		}
++
++		return false;
++	}
++
+ 	return true;
+ }
+ 
+ bool
+ udf_resolve_bin(as_storage_rd* rd, const char* name)
+ {
+-	return true;
++	return ! (xdr_ext_ns_enabled(rd->ns) &&
++			is_floor_name((const uint8_t*)name, strlen(name)));
+ }
+ 
+ void
+ delete_bin(as_storage_rd* rd, const as_msg_op* op, uint64_t msg_lut)
+ {
+-	as_bin_delete_w_len(rd, op->name, op->name_sz);
++	if (! xdr_ext_ns_enabled(rd->ns)) {
++		as_bin_delete_w_len(rd, op->name, op->name_sz);
++		return;
++	}
++
++	as_bin* b = as_bin_get_or_create_w_len(rd, op->name, op->name_sz);
++
++	as_bin_set_tombstone(b);
++	stamp_bin_from_op(b, op);
+ }
+ 
+ void
+ udf_delete_bin(as_storage_rd* rd, const char* name)
+ {
+-	as_bin_delete(rd, name);
++	if (! xdr_ext_ns_enabled(rd->ns)) {
++		as_bin_delete(rd, name);
++		return;
++	}
++
++	as_bin* b = as_bin_get_or_create(rd, name);
++
++	as_bin_set_tombstone(b);
+ }
+ 
+ void
+ write_resolved_bin(as_storage_rd* rd, const as_msg_op* op, uint64_t msg_lut,
+ 		as_bin* b)
+ {
++	if (xdr_ext_ns_enabled(rd->ns)) {
++		stamp_bin_from_op(b, op);
++	}
+ }
+ 
+ // Caller has already handled destroying all bins' particles.
+ void
+ delete_all_bins(as_storage_rd* rd)
+ {
++	if (xdr_ext_ns_enabled(rd->ns)) {
++		xdr_ext_tombstone_all(rd);
++		return;
++	}
++
+ 	rd->n_bins = 0;
+ }
+ 
+@@ -239,6 +512,10 @@ delete_all_bins(as_storage_rd* rd)
+ void
+ write_delete_record(as_record* r, as_index_tree* tree)
+ {
++	if (r->tombstone == 1) {
++		return; // bin cemetery stays in the index
++	}
++
+ 	as_index_delete(tree, &r->keyd);
+ }
+ 
+diff --git a/as/src/transaction/write.c b/as/src/transaction/write.c
+index a2837f86..e5ec5fdb 100644
+--- a/as/src/transaction/write.c
++++ b/as/src/transaction/write.c
+@@ -50,6 +50,7 @@
+ #include "base/proto.h"
+ #include "base/set_index.h"
+ #include "base/transaction.h"
++#include "base/xdr_ext.h"
+ #include "base/transaction_policy.h"
+ #include "base/truncate.h"
+ #include "base/xdr.h"
+@@ -1215,9 +1216,11 @@ write_master_apply(as_transaction* tr, as_index_ref* r_ref, as_storage_rd* rd,
+ 		si_needs_bins = set_has_si && r->in_sindex == 1;
+ 	}
+ 
+-	// For sindex, we must read existing record even if replacing.
++	// For sindex, we must read existing record even if replacing. CE XDR - a
++	// replace must also read existing bins, to tombstone them.
+ 	rd->ignore_record_on_device = is_replace && ! si_needs_bins &&
+-			! as_masking_must_mask(rd->mask_ctx, true);
++			! as_masking_must_mask(rd->mask_ctx, true) &&
++			! xdr_ext_ns_enabled(ns);
+ 
+ 	as_bin stack_bins[RECORD_MAX_BINS + m->n_ops];
+ 
+@@ -1255,8 +1258,9 @@ write_master_apply(as_transaction* tr, as_index_ref* r_ref, as_storage_rd* rd,
+ 		memcpy(old_bins, rd->bins, n_old_bins * sizeof(as_bin));
+ 		n_old_bins_saved = n_old_bins;
+ 
+-		// If it's a replace, clear the new bins array.
+-		if (is_replace) {
++		// If it's a replace, clear the new bins array. (CE XDR - not if the
++		// namespace keeps bin tombstones - prepare_bin_metadata() handles it.)
++		if (is_replace && ! xdr_ext_ns_enabled(ns)) {
+ 			rd->n_bins = 0;
+ 		}
+ 	}

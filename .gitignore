@@ -1,0 +1,13 @@
+# CE server source (fetched + patched by build_server.sh)
+temps/
+# build outputs
+docker/build/
+daemon/build/
+logs/
+# generated test / perf results
+perf_results/
+__pycache__/
+.pytest_cache/
+*.pyc
+# raw research notes (summarised in reports/)
+research_notes/

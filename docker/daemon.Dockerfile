@@ -1,0 +1,13 @@
+# aerospike-ce-xdr - CE XDR daemon (C++17, no external dependencies)
+FROM ubuntu:24.04 AS build
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends g++ make && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY daemon/Makefile ./
+COPY daemon/src ./src
+RUN make -j"$(nproc)" && strip build/aerospike-ce-xdr
+
+FROM ubuntu:24.04
+COPY --from=build /src/build/aerospike-ce-xdr /usr/bin/aerospike-ce-xdr
+EXPOSE 3100
+ENTRYPOINT ["/usr/bin/aerospike-ce-xdr", "--config", "/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf"]
