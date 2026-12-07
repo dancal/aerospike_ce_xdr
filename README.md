@@ -1,20 +1,30 @@
 # Aerospike CE XDR (aerospike-ce-xdr)
 
-Aerospike Community Edition(8.1.2.5 기반)에 **양방향(active-active) XDR**을 붙인 구현이다.
-서버에는 최소 패치만 넣고, 실제 전송은 노드별 사이드카 데몬 **`aerospike-ce-xdr`(C++17)** 가 맡는다.
-동기화와 충돌 해결은 **bin 단위 LWW(last-writer-wins)** 로 한다.
-**다중 노드 클러스터**(예: DC당 6대, 노드마다 데몬 1개)를 지원하고, **Prometheus 메트릭**(`:9146/metrics`)을 낸다.
+Aerospike Community Edition(8.1.2.5)에 **양방향(active-active) XDR**을 붙인 구현이다.
+
+- **구성**: 서버에는 최소 패치만 넣는다. 실제 전송은 노드마다 붙는 데몬 **`aerospike-ce-xdr`(C++17)**가 맡는다. 서버 패치만으로는 복제되지 않으므로 **두 가지 모두 필요하다**.
+- **충돌 해결**: bin 단위 LWW(last-writer-wins). 삭제는 tombstone으로 전파한다.
+- **클러스터**: DC당 N대(예: 6대)를 지원하며, 노드마다 데몬 1개를 둔다.
+- **모니터링**: 각 데몬이 `:9146/metrics`를 열고, Prometheus가 수집(pull)한다.
+- **배포**: 배포판별 deb/rpm 패키지 두 개(`aerospike-ce-xdr-server`, `aerospike-ce-xdr`)를 GitHub Release로 낸다(8장). 버전은 CE 버전 하나(`VERSION`)다.
 
 ```
-            DC1                                             DC2
- ┌────────────────────────────┐                 ┌────────────────────────────┐
- │ server-dc1  (patched CE)   │                 │ server-dc2  (patched CE)   │
- │   src-id 1, ring, tombs    │                 │   src-id 2, ring, tombs    │
- │        ▲ loopback          │                 │        ▲ loopback          │
- │        │ type-5 + XDR write│                 │        │                   │
- │ daemon-dc1 aerospike-ce-xdr│◀── TCP :3100 ──▶│ daemon-dc2 aerospike-ce-xdr│
- └────────────────────────────┘ batch/ack/hb    └────────────────────────────┘
+        DC1 (src-id 1)                                   DC2 (src-id 2)
+ ┌──────────────────────────────┐               ┌──────────────────────────────┐
+ │ node 1                       │               │                       node 1 │
+ │  asd ◀─loopback─▶ ce-xdr  ◀──┼── TCP :3100 ──┼──▶ ce-xdr ◀─loopback─▶ asd   │
+ │ node 2                       │               │                       node 2 │
+ │  asd ◀─loopback─▶ ce-xdr  ◀──┼───────────────┼──▶ ce-xdr ◀─loopback─▶ asd   │
+ │ ... node N (same)            │               │            (same) node N ... │
+ └───────────────────┬──────────┘               └──────────┬───────────────────┘
+                     │ :9146/metrics                :9146  │
+                     └──────────────▶ Prometheus ◀─────────┘
+ asd = aerospike-ce-xdr-server (patched CE)   ce-xdr = aerospike-ce-xdr daemon
 ```
+
+**설계 문서**:
+- [docs/DESIGN.md](docs/DESIGN.md): 구현된 설계. 구성도, 데이터 모델, 병합 규칙, 프로토콜, 클러스터, 장애 처리, 배포를 다룬다.
+- [reports/](reports/): EE XDR 조사와 원래 계획. Part D에 계획 대비 변경을 정리했다.
 
 ## 1. 디렉터리
 
@@ -34,11 +44,14 @@ Aerospike Community Edition(8.1.2.5 기반)에 **양방향(active-active) XDR**�
 | `docker/nettools.Dockerfile` | 장애 주입용 iptables/tc 이미지(`aerospike-ce-xdr-nettools`) |
 | `tools/xdr_meta.py` | 레코드의 bin별 LUT/src/tombstone 메타 덤프(디버깅) |
 | `tools/bench.py` | 간이 처리량/지연 측정 |
-| `reports/` | EE XDR 조사 보고서와 설계 결정(C9) |
+| `docs/DESIGN.md` | 구현 기준 설계서(구성도·데이터 모델·프로토콜·클러스터·배포) |
+| `reports/` | EE XDR 조사 보고서와 원래 개발 계획(Part D: 계획 대비 변경) |
 | `VERSION`, `packaging/server.commit` | 고정한 CE 서버 버전(= 릴리스 버전)과 그 upstream 커밋 |
 | `packaging/`, `.github/workflows/release.yml` | deb/rpm 패키지 빌드, 설치 smoke test, GitHub Release 자동화(8장) — 결과는 `dist/`(저장소에 포함하지 않음) |
 
 ## 2. 빌드·실행·테스트
+
+이 장은 docker 테스트 베드 기준이다. 실제 서버에 설치하는 방법은 8장(패키지)을 본다.
 
 ```bash
 # 1) 서버 빌드 → aerospike-ce-xdr-server:latest   (로그: logs/build.log)
@@ -54,7 +67,7 @@ docker build -t aerospike-ce-xdr-nettools:latest -f docker/nettools.Dockerfile d
 docker compose --profile test run --rm tests                         # 전체(~2분)
 docker compose --profile test run --rm tests pytest -m "not slow"    # 단절 테스트 제외(~30초)
 
-# 3-1) 클러스터 베드(DC당 3노드, RF 2) + Prometheus — 3.5절, 7장
+# 3-1) 클러스터 베드(DC당 3노드, RF 2) + Prometheus — 3.2절, 7장
 docker compose -f docker-compose.cluster.yml --profile monitoring up -d --wait
 docker compose -f docker-compose.cluster.yml --profile test run --rm tests   # 클러스터 전용 포함(~3분)
 
@@ -89,67 +102,38 @@ docker compose down            # 정리 (memory 엔진이라 데이터도 사라
 
 ## 3. 동작 원리
 
-### 3.1 버전과 충돌 해결 규칙
+자세한 내용은 [docs/DESIGN.md](docs/DESIGN.md)에 있다. 요약은 다음과 같다.
 
-- 전역 버전은 **(LUT, src-id)** 쌍이고, 사전식으로 비교한다. generation은 각 DC 안에서만 쓴다.
-- XDR 네임스페이스의 LUT는 **HLC**다. 갱신 규칙은 `lut = max(now, 이전 lut + 1)`이다.
-- **bin마다 LUT와 src-id**를 저장한다. `lut==0`은 "레코드 LUT와 같음", `src==0`은 "로컬 출처"라는 뜻이다.
-- 원격에서 들어온 bin은 **stamp가 더 클 때만** 반영한다. 같거나 작으면 이미 반영된 것으로 보고 버린다. 모든 bin이 지면 `LOST_CONFLICT`를 반환한다.
-- 레코드 삭제는 예약 bin `__xdr_floor__`에 **delete floor** stamp를 남기는 방식이다. floor보다 **엄격히 오래된** bin은 tombstone이 된다. 결과는 다음과 같다.
-  - 삭제보다 늦은 쓰기는 살아남는다.
-  - 삭제보다 이른 쓰기는 늦게 도착해도 레코드를 되살리지 못한다(부활 방지).
-- 모든 bin이 tombstone이면 **bin cemetery**가 된다. 인덱스에는 남지만 클라이언트에는 보이지 않는다.
-- replace는 "전체 tombstone + 새 bin"으로 처리한다. 새 bin은 floor와 stamp가 같아서 살아남는다.
-- void-time(TTL)은 **레코드 LUT 기준 LWW**다. 쓰기, touch, TTL 변경 중 마지막 것의 TTL이 이긴다. TTL 단축(무기한 → 300초 등)도 전파된다. 레코드 LUT가 같을 때만 max-merge(0 = 무기한 우선)로 결정한다.
-- 한쪽에서 만료된 레코드는 다른 쪽의 더 늦은 쓰기가 오면 **전체 bin과 함께** 되살아난다. 그래서 기본값으로 레코드의 전체 상태(모든 bin)를 보낸다(`ship-local-bins-only`).
-
-### 3.2 서버 패치 (`patches/ce-xdr.patch`, 15개 파일)
-
-- **`base/xdr_ext.{h,c}`(신규)**
-  - namespace별 **변경 링**: 엔트리 1M개, (digest, lut).
-  - **type-5 제어 프로토콜**(loopback만 허용): PULL / READ_META / SCAN / SET_SAFE_LUT / STATUS / CLUSTER.
-    - CLUSTER: 클러스터 키, 자기 node-id, succession 목록, **이 노드가 (acting) master인 파티션 비트맵**.
-    - SCAN: master 파티션만 보는 옵션, 파티션당 응답 상한(`CE_XDR_SCAN_MAX`, 기본 20만)을 넘으면 마지막 digest부터 **이어서 스캔**(resume).
-  - **tomb raider**: safe-LUT보다 오래된 cemetery를 제거한다.
-  - floor/tombstone 헬퍼.
-- **`rw_utils_ce.c`**: bin 단위 resolve, stamp 적용, 삭제를 쓰기로 변환, HLC 경계, void-time merge, skew 상한(60s)이 바뀌었다. 실패 시 unwind 범위도 넓혔다.
-- **`bin_ce.c`, `record_ce.c`, `flat_ce.c`**: bin tombstone 상태, cemetery 통계와 set-index 처리, src-id와 cemetery 플래그를 저장하는 부분이 바뀌었다.
-- **`record.c`**: **replica 쓰기는 변경 링에 넣지 않는다.** 레코드는 그 쓰기를 실행한 master의 데몬만 보낸다(3.5절).
-- **XDR 적용 시 레코드 LUT는 원본의 LUT를 유지**한다(도착 시각이 아니라). 그래야 다음에 도착하는 상태와 TTL LWW 비교가 전송 지연과 무관하게 맞다.
-- **`write.c`, `read_touch.c`, `udf_record.c`**: 공용 코드를 최소한으로 고쳤다.
-  - replace 시 기존 bin을 읽는다.
-  - read-touch와 UDF에서 bin LUT를 고정한다.
-- **`delete_ce.c`**: XDR ns에서 batch/내부 삭제를 거부한다.
-- **`cfg.c`, `cfg_info.c`**: `xdr { src-id }`, `conflict-resolve-writes`, `xdr-tomb-raider-period` 등의 사용을 허용한다.
-- **`xdr_ce.c`**: 훅을 xdr_ext에 연결한다.
-  - XDR로 들어온 쓰기는 링에 넣지 않는다(루프 방지).
-  - 서버 설정의 `dc` 컨텍스트는 거부한다. DC는 aerospike-ce-xdr에서 설정한다.
-
-### 3.3 aerospike-ce-xdr
-
-| 구성요소 | 역할 |
-|---|---|
-| shipper (peer당 1) | PULL(이 노드가 master로 실행한 변경) → digest 중복 제거 → READ_META → 레코드의 **모든 bin**(stamp 포함)과 void-time, 레코드 LUT를 BATCH로 보낸다. 수신 측은 stamp로 걸러내므로 이미 가진 bin은 무시된다. 최대 `max-inflight-batches`개를 ack 없이 **파이프라이닝**해 WAN RTT를 숨긴다. peer 주소 목록 중 하나(node-id로 분산)에 붙고, 실패하면 다음 주소로 넘어간다. heartbeat로 자기 LST와 **클러스터 LST**를 알린다. 넘겨받은 파티션은 handoff 복구(3.5절)로 보낸다. |
-| receiver | HELLO, BATCH, HEARTBEAT, STATS, PAUSE를 처리한다. 배치는 데몬 공용 **apply pool**(`apply-threads`개 워커, 각자 로컬 연결)에서 **여러 배치를 동시에** 적용한다. LWW라 순서와 무관하다. ack는 연결별 acker 스레드가 순서대로 보낸다. 레코드마다 **XDR write**를 보낸다(INFO1_XDR, op별 8B stamp, tombstone은 NULL particle, field 251 void-time). 일시 오류는 재시도한다. |
-| publisher | 1초마다 클러스터 뷰(파티션 소유권)를 갱신하고, 노드별 진행 상황을 `_ce_xdr` 공유 레코드에 기록한다. `safe = min(클러스터 LST, peer 클러스터가 알려준 LST)`를 계산해 SET_SAFE_LUT로 서버에 알린다. 클러스터 epoch 확인, 지연 알람과 주기 통계 로그도 맡는다. |
-| metrics | `metrics-listen`(기본 `0.0.0.0:9146`)에서 Prometheus 텍스트 포맷으로 `/metrics`를 낸다(7장). |
-
-- **LST**: 이 값보다 작은 stamp의 로컬 변경은 모두 peer에 반영됐다는 기준선이다.
-  - 링을 다 비웠으면 `now − lst-margin-ms`로 올린다.
-  - 다 비우지 못했으면 `min(now, batch 최대 lut) − margin`으로 올린다.
-- **복구**(LST 이후 전체 SCAN 후 재전송). 다음 경우에 수행한다.
-  - 데몬 시작 시(checkpoint에서 LST를 읽음)
-  - 링 overflow(gap)
-  - 로컬 서버 재시작(epoch 변경)
+- **버전과 병합**:
+  - 전역 버전은 bin마다 붙는 **(LUT, src-id)**이고, LUT는 HLC(`max(now, 이전 lut + 1)`)다.
+  - 원격에서 온 bin은 stamp가 더 클 때만 반영한다. 반영은 멱등이고 순서와 무관하다.
+  - 삭제는 delete floor(`__xdr_floor__`)와 tombstone으로 남는다. 그래서 늦게 도착한 옛 쓰기가 레코드를 되살리지 못한다.
+  - TTL은 레코드 LUT 기준 LWW다(TTL 단축도 전파된다).
+- **서버 패치**(15개 파일):
+  - namespace별 변경 링(master 쓰기만)
+  - loopback 전용 제어 명령(PULL, READ_META, SCAN, SET_SAFE_LUT, STATUS, CLUSTER)
+  - bin 단위 LWW와 tombstone
+  - safe-LUT 기반 tomb raider
+- **데몬**:
+  - shipper: 링 → READ_META → BATCH(파이프라이닝)
+  - receiver: apply pool로 동시 적용
+  - publisher: 클러스터 뷰, 진행 기록, safe-LUT
+  - metrics: Prometheus `/metrics`
+- **LST와 복구**: LST는 "이보다 이른 변경은 모두 반영됨"이라는 기준선이다. 다음 경우에는 LST 이후를 SCAN해 다시 보낸다.
+  - 데몬이나 서버 재시작
+  - 링 overflow
   - 전송 실패
-  - **backlog 기반 scan catch-up**: 링 backlog가 `max(scan-catchup-min-backlog, ns 레코드 수)`를 넘을 때. 쓰기가 전송 능력을 넘거나 긴 단절 뒤라는 뜻이다. 링은 갱신마다 한 번씩 보내지만 SCAN은 바뀐 레코드당 한 번만 보내므로 항상 더 싸다.
-- **링크 장애 감지**: blackhole이면 send/recv 타임아웃(`peer-timeout-ms`, 10초)과 TCP keepalive로 감지한다. 재연결은 `connect-timeout-ms`(3초)와 백오프 최대 `reconnect-max-backoff-ms`(1초)로 시도한다.
-- **peer 클러스터 데이터 유실 감지**(HELLO_ACK/HB_ACK의 **클러스터 epoch** 변경): 클러스터 epoch은 `_ce_xdr`의 레코드에 있는 무작위 값이다. 클러스터 전체가 데이터를 잃어 그 레코드가 사라졌을 때만 새로 만들어진다. 노드 한 대가 재시작하면 replica가 레코드를 갖고 있으므로 바뀌지 않는다. 바뀌면 다음을 한다.
-  - LST를 0으로 되돌린다.
-  - **출처와 관계없이 모든 bin**을 다시 보낸다(`resync_all`, checkpoint에도 저장).
-- 같은 bin에 대해 반영이 멱등이고 순서와 무관하므로, 같은 내용을 다시 보내도 언제나 안전하다.
+  - 큰 backlog
+  - 파티션 인계
 
-### 3.4 설정
+  단절이 얼마나 길든 같은 경로를 탄다.
+- **클러스터**:
+  - 각 노드의 데몬은 자기 노드가 master인 변경만 보낸다.
+  - 진행 상황은 `_ce_xdr` set에 공유한다.
+  - 노드가 죽으면 새 master가 클러스터 floor부터 넘겨받은 파티션을 스캔한다.
+  - tombstone은 양쪽 클러스터의 모든 노드가 반영한 뒤(safe-LUT)에만 지운다.
+
+### 3.1 설정
 
 **서버(`aerospike.conf`)**
 
@@ -162,7 +146,7 @@ namespace test {
 }
 ```
 
-변경 링 크기는 서버 환경 변수 `CE_XDR_RING_ENTRIES`로 정한다(기본 4,194,304개, 112MiB/ns, compose에 명시). 링을 넘는 지연은 SCAN으로 메운다.
+변경 링 크기는 서버 환경 변수 `CE_XDR_RING_ENTRIES`로 정한다(기본 4,194,304개, 112MiB/ns). compose에는 명시돼 있고, 패키지 설치에서는 `/etc/sysconfig/aerospike`에 넣는다. 링을 넘는 지연은 SCAN으로 메운다.
 
 다음 경우에는 서버가 기동을 거부한다.
 - XDR ns가 있는데 `src-id`가 없는 경우
@@ -195,7 +179,7 @@ namespace test {
 | `ship-local-bins-only` | false | true면 로컬 출처 bin만 보낸다(대역폭 절약). 다만 원격 출처 bin만 있는 레코드에 대한 touch와, 한쪽에서 만료된 레코드의 복원이 불완전해진다. |
 | `log-level` | info | debug / info / warning / error |
 
-### 3.5 클러스터 운영 (예: DC당 6대)
+### 3.2 클러스터 운영 (예: DC당 6대)
 
 **배치**: 모든 노드에 데몬을 하나씩 사이드카로 띄운다(loopback으로 자기 노드에 붙음). DC 안의 모든 노드는 같은 `aerospike.conf`(같은 `src-id`)와 같은 `aerospike-ce-xdr.conf`를 쓴다. `peer`에는 원격 DC의 모든 노드를 적는다.
 
@@ -350,7 +334,6 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 - **시계**: DC 간 시계 오차가 크면 "최신"의 정의가 그만큼 흔들린다.
   - 로컬 쓰기는 기존 bin LUT가 현재 시각보다 60초 넘게 앞서 있으면 거부된다(skew 상한).
   - NTP 동기화가 전제다.
-- 빌드된 서버의 버전 문자열은 `git describe` 때문에 `7.2.0.19`로 보인다. 소스는 8.1.2.5 커밋이다.
 
 ## 7. 모니터링 (Prometheus)
 

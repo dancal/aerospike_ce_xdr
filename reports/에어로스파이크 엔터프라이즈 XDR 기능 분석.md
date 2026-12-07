@@ -1,5 +1,10 @@
 # CE 위에 bin 단위 양방향 XDR 다시 세우기
 
+> **문서 상태 (2026-12-07 갱신)**
+> - Part A~C는 구현 **전**에 쓴 조사와 개발 계획이다. 당시 이름과 가정이 그대로 남아 있다. 예를 들어 데몬은 `asxdrd`, 예약 set은 `_asxdr`로 적혀 있다.
+> - 실제 구현 이름은 `aerospike-ce-xdr`와 `_ce_xdr`이다. 구현된 설계는 [`docs/DESIGN.md`](../docs/DESIGN.md)가 기준이다.
+> - 계획과 구현이 달라진 점은 **Part D**에 정리했다.
+
 Aerospike EE XDR(5.0 이후)은 생각보다 단순한 세 가지 장치로 이루어져 있다. 첫째, 쓰기마다 **(DC × namespace × partition) 인메모리 큐에 digest+LUT(엔트리당 25바이트)만** 넣는다. 둘째, **partition별 LST(Last Ship Time) 워터마크**를 SMD에 영속화하고 "LUT > LST인 레코드는 ship 후보"라는 불변식으로 큐 overflow, 재기동, rewind를 모두 **primary index 스캔(recovery)**으로 흡수한다. 셋째, 레코드를 **ship 시점에 로컬에서 다시 읽어** 원격 master에 일반 client write 모양(`AS_MSG_INFO1_XDR` 비트 + LUT 필드 14 + op별 `has_lut` 8바이트)으로 보낸다 ([Lifecycle](https://aerospike.com/docs/database/manage/xdr/lifecycle/), [Architecture](https://aerospike.com/docs/database/learn/architecture/xdr/)). 양방향 충돌은 5.4 이후의 bin convergence가 처리한다. 이것은 **(bin LUT ms, src-id) 사전식 LWW**이며, 삭제 수렴은 **durable delete가 남기는 bin cemetery**에서만 보장된다. 공식 문서도 bin convergence가 "최종 상태 수렴만 보장하고 중간 업데이트는 잃을 수 있다"고 명시한다 ([Convergence](https://aerospike.com/docs/database/manage/xdr/convergence), [Architecture](https://aerospike.com/docs/database/learn/architecture/xdr/)). CE 8.1.2.5 소스(`36bd2daa`)에는 이 기능의 **골격이 거의 모두 남아 있다.** 훅 호출부, bin LUT/src-id 필드, flat 포맷 플래그, tombstone을 인지하는 공용 코드가 있고, 비어 있는 것은 `*_ce.c` 스텁 구현과 shipping 엔진뿐이다. 따라서 권고 경로는 다음과 같다. 서버에는 (1) bin 메타데이터 영속화와 병합 규칙, (2) 모든 삭제를 record tombstone(cemetery)으로 바꾸는 경로와 tomb raider, (3) partition별 변경 ring과 pull API, (4) 메타데이터 포함 read/scan 응답을 패치한다. shipping, LST, recovery, WAN 전송, TLS, 압축은 노드별 사이드카 데몬 `asxdrd`에 둔다. 이전 설계 초안과 비교해 EE 분석으로 바뀐 점은 네 가지다. 삭제 훅은 `drop_master`에 새로 두지 않고 기존 `convert_to_write` 훅으로 삭제를 write로 바꿔 처리한다. tombstone GC 조건에는 "내가 보낸 것"뿐 아니라 "**상대 DC가 나에게 보낼 것**의 워터마크"까지 넣어야 한다. 변경 ring은 prole에서도 유지해야 한다. LST 저장소는 CE의 namespace 2개 제한(`AS_NAMESPACE_SZ 2`)을 감안해 별도 namespace가 아니라 예약 set에 두는 편이 낫다. generation을 DC 간에 같게 만들 수 없다는 이전 결론은 EE도 같다. EE도 generation은 DC마다 독립이고 XDR write가 목적지에서 generation을 로컬로 증가시킨다 ([Forum](https://discuss.aerospike.com/t/how-generation-field-gets-updated-when-xdr-is-replicating-the-record/6837)).
 
 > 표기: **[문서]** 공식 문서·블로그·릴리스 노트로 확인한 사실, **[CE 소스]** 로컬 CE 8.1.2.5 소스(`/home/docker_work/aerospike_xdr/temps/aerospike-server`, HEAD `36bd2daa "Publish CE v8.1.2.5 to master"`)로 확인한 사실, **[추론]** 근거로부터의 해석, **[미확인]** 공개 자료로 확인할 수 없는 부분. 노트 일부에 적힌 7.2.0.19/8.2.0.1은 태그를 잘못 읽은 것이며, 이 보고서는 8.1.2.5를 기준으로 한다. 소스 경로는 저장소 루트 기준 상대 경로다.
@@ -341,6 +346,63 @@ EE에서 generation은 **DC마다 독립**이다. XDR write와 로컬 write가 �
 | 만료·eviction | eviction 금지 강제 / 경고만 | XDR ns에서 eviction 설정 시 기동 거부 |
 | ring pull API | type-5 훅 / info 명령 / 공유메모리 | type-5 훅(이미 dispatch됨). 공유메모리는 성능 이슈가 생기면 |
 | 데몬 언어 | Go / Rust / C | Go 또는 Rust(자체 wire codec 필수, 공개 클라이언트가 has_lut 미지원) |
+
+---
+
+## Part D. 구현 결과: 계획 대비 변경 (2026-12-07)
+
+구현은 CE 8.1.2.5(`36bd2daa`)를 기준으로 끝났다. 검증 결과는 다음과 같다.
+- 단일 노드 테스트 33개, 클러스터(DC당 3노드, RF 2) 테스트 37개를 통과했다.
+- 실제 75초 단절과 압축된 장시간 단절 시험에서 수렴했다.
+- ubuntu22.04/24.04, debian12, el9 패키지를 만들었다.
+
+설계 세부는 [`docs/DESIGN.md`](../docs/DESIGN.md)에 있다.
+
+### D1. C9 결정의 최종값
+
+| 결정 | 계획(C9 권고) | 구현 |
+|---|---|---|
+| LST 저장소 | 예약 set `_asxdr` + global min은 SMD | 예약 set **`_ce_xdr`**만 쓴다(노드별 bin). SMD는 쓰지 않는다. |
+| `AS_NAMESPACE_SZ` | 유지 | 유지 |
+| ship 범위 | 로컬 origin bin 중 `lut > LST − margin` | 기본으로 레코드의 **모든 bin**을 보낸다. 수신 측 stamp 비교로 걸러진다. 한쪽에서 만료된 레코드를 복원하려면 전체 상태가 필요하기 때문이다. `ship-local-bins-only true`로 계획대로 바꿀 수 있다. |
+| 로컬 쓰기 skew | 수용 + 60초 하드 상한 | 그대로 |
+| void_time 병합 | max-merge(TTL 단축 미전파를 문서화) | **레코드 LUT 기준 LWW**(동률만 max-merge). 장시간 단절 시험에서 TTL 단축이 전파되지 않아 TTL 불일치가 생겨 바꿨다. |
+| replace | 변환 허용 | 그대로("전체 tombstone + 새 bin") |
+| 장기 단절 시 tombstone | 무기한 보존 + 알람 | 그대로(`tombstones` 지표, `CeXdrSafePointStuck` 알림) |
+| v1 스토리지 | memory 먼저 | memory로 검증했다. SSD tomb raider(cenotaph)는 미구현이다. |
+| 토폴로지 | 2-DC, 프로토콜은 N-DC 가정 | 그대로(peer 여러 개는 미검증) |
+| eviction | 설정 시 기동 거부 | 그대로 |
+| ring pull API | type-5 훅 | 그대로. 명령은 PULL, READ_META, SCAN, SET_SAFE_LUT, STATUS, CLUSTER 6종 |
+| 데몬 언어 | Go 또는 Rust | **C++17**(사용자 결정), 외부 의존성 없음 |
+
+### D2. 구조가 바뀐 부분
+
+| 항목 | 계획 | 구현 | 이유 |
+|---|---|---|---|
+| 데몬 이름 | `asxdrd` | `aerospike-ce-xdr` | 사용자 결정 |
+| 변경 ring | (ns, pid)별, prole에도 유지, `lost_upto_lut ≤ LST`이면 인계 후에도 ring 신뢰 | **namespace당 1개, master 쓰기만** 기록 | 인계 판정 상태 머신 대신 "새 master가 클러스터 floor부터 masters-only SCAN"으로 단순화했다. 정확성은 SCAN이 보장하고, 인계 중에는 LST를 묶어 둔다(hold). |
+| 파티션 소유권 | `replicas` info 폴링 | 서버 명령 `CLUSTER`(master 비트맵, succession, 클러스터 키) | info 파싱 없이 한 번에 얻는다. |
+| 수신 적용 | 데몬이 클러스터를 tend해서 master로 직송 | 로컬 노드에 XDR write, 서버가 master로 proxy | 구현이 단순하다. 대가로 proxy 홉이 한 번 생긴다(README 6장). |
+| 원격 데이터 유실 감지 | — | 클러스터 epoch(`_ce_xdr`의 create-only 무작위 값) | 노드 epoch을 쓰면 원격 노드 하나가 재시작할 때마다 전량 재전송이 일어났다. |
+| 떠난 노드 | — | `departed-safe-grace-ms`(60초) 동안 safe point에, `departed-retain-ms`(1시간) 동안 복구 floor에 반영 | 노드 제거와 node-id 변경에서 safe point가 영원히 멈추지 않게 하면서, 그 노드가 못 보낸 변경은 덮는다. |
+| XDR 적용 LUT | `max(now, lut+1, max incoming lut)` | `max(old_lut, max bin stamp, 원본 rec-lut)`(도착 시각을 쓰지 않음) | 클러스터 시험에서 TTL LWW 비교가 전송 지연에 좌우되는 문제를 발견했다. |
+| WAN 계층 | mTLS 1.3, zstd, 다중 스트림, credit 흐름 제어 | 평문 TCP 하나 + 파이프라이닝(`max-inflight-batches`) + 동시 적용 | v1 범위에서 뺐다. TLS와 압축은 남은 과제다(README 6장). |
+| 운영 API | rewind, DC add/remove, `dc-state`(HTTP/gRPC) | `--stats`, `--pause`, Prometheus `/metrics`, 알림 규칙 12개, Grafana | rewind와 동적 DC 변경은 미구현이다. |
+| 메트릭 이름 | EE와 같은 이름 | `aerospike_ce_xdr_*`(라벨 dc/namespace/node/peer) | EE 지표와 의미가 다르다(클러스터 LST, handoff 등). 섞이지 않게 접두사를 분리했다. |
+| 배포 | — | deb/rpm 패키지(`aerospike-ce-xdr-server`가 stock을 대체), GitHub Release 자동화. 버전은 CE 버전 하나 | 사용자 요구 |
+
+### D3. 아직 하지 않은 것 (Part C 대비)
+
+- SSD tomb raider(cenotaph)와 SSD cold start 부활 시험
+- 데몬 간 TLS와 압축
+- rewind와 동적 DC 추가·제거
+- set/bin/expression 필터
+- truncate 전달
+- batch 적용
+- CRDT 카운터
+- 수신 측 master 직송
+- 3개 이상 DC 시험
+- 6대 이상 클러스터 시험
 
 ---
 
