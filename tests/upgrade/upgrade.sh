@@ -23,6 +23,9 @@
 #
 # Needs the images of this tree (./build_server.sh, docker compose build).
 set -uo pipefail
+# A relative OUT is the caller's, not this repository's (and compose takes a
+# relative bind source without "./" for a volume name).
+[[ -n ${OUT:-} ]] && OUT=$(realpath -ms "$OUT")
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
 FROM=${1:-prev}

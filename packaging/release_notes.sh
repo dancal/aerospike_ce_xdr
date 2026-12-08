@@ -17,7 +17,7 @@ a pre-shared key per DC pair, zstd, delta shipping) and Prometheus metrics
 
 | Package | Contents |
 |---|---|
-| \`aerospike-ce-xdr-server-$P-<distro>\` | Aerospike CE $S \`asd\` with \`patches/ce-xdr.patch\`. Replaces \`aerospike-server-community\` (same files, same \`aerospike.service\`). Namespaces without \`conflict-resolve-writes true\` behave like stock CE. |
+| \`aerospike-ce-xdr-server-$P-<distro>\` | Aerospike CE $S \`asd\` with \`patches/ce-xdr.patch\`. Replaces \`aerospike-server-community\` (same files, same \`aerospike.service\`). Namespaces without \`conflict-resolve-writes true\` behave like stock CE. Built without the Community Edition's limits: 256 nodes in a cluster (CE: 8), 32 namespaces (CE: 2), no limit on a node's storage (CE: 5 TiB / 8). |
 | \`aerospike-ce-xdr-$P-<distro>\` | The replication daemon, \`aerospike-ce-xdr.service\`, \`/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf\`, monitoring files in \`/usr/share/doc/aerospike-ce-xdr\`. |
 
 Distros: ubuntu22.04, ubuntu24.04, debian12 (\`.deb\`), el9 (\`.rpm\`) - x86_64.

@@ -2,9 +2,9 @@
 # One command to verify a change before it ships.
 #
 #   ./verify.sh                 standard: everything a code change needs (~30 min)
-#   ./verify.sh quick           static checks, unit tests, build, fast suite (~3 min)
+#   ./verify.sh quick           static checks, unit tests, build, limits, fast suite (~3 min)
 #   ./verify.sh full            before a release: + sanitizers on the cluster bed,
-#                               upgrade, storage compatibility, performance, packages (~70 min)
+#                               upgrade, storage compatibility, performance, packages (~75 min)
 #   ./verify.sh soak --minutes 60     random faults for an hour, then the memory check
 #   ./verify.sh asan upgrade    any stages, by name
 #   ./verify.sh --list          the stages of every level
@@ -15,10 +15,16 @@
 #   unit          daemon builds without warnings; unit tests and codec fuzzer under
 #                 ASan/UBSan (daemon/tests); every sample / bed configuration loads
 #   build         server (patch applied), daemon and test images from this tree
+#   limits        beyond the Community Edition's limits: 9 nodes, 3 namespaces and
+#                 4 TiB of files per node in one cluster; stock CE refuses the same
+#                 configuration; in full: a stock CE cluster of 8 replaced node by
+#                 node and grown to 10 (tests/limits/limits.sh)
 #   single        whole suite on the single-node bed (incl. slow tests and chaos)
 #   single-fast   ... without the slow tests
 #   cluster       whole suite on the 3+3 node bed (incl. Prometheus rules)
 #   cluster6      whole suite on the 6+6 node bed (docker-compose.cluster6.yml)
+#   cluster10     whole suite on the 10+10 node bed, 3 namespaces - more nodes and
+#                 namespaces than CE allows (docker-compose.cluster10.yml)
 #   asan, tsan    suite + chaos with the daemons built with ASan/UBSan/LSan or TSan
 #   asan-cluster, tsan-cluster    the same on the cluster bed
 #   chaos         more rounds of random faults under the oracle, both beds
@@ -45,11 +51,11 @@ cd "$(dirname "$0")"
 ROOT=$PWD
 . packaging/version.sh
 
-L_quick=(static unit build single-fast)
-L_standard=(static unit build single cluster asan tsan chaos memory)
-L_full=(static unit build single cluster cluster6 asan tsan asan-cluster tsan-cluster chaos memory upgrade storage perf packages)
+L_quick=(static unit build limits single-fast)
+L_standard=(static unit build limits single cluster asan tsan chaos memory)
+L_full=(static unit build limits single cluster cluster6 cluster10 asan tsan asan-cluster tsan-cluster chaos memory upgrade storage perf packages)
 L_soak=(build soak)
-ALL_STAGES=(static unit build single single-fast cluster cluster6 asan tsan asan-cluster tsan-cluster chaos memory upgrade storage perf packages soak)
+ALL_STAGES=(static unit build limits single single-fast cluster cluster6 cluster10 asan tsan asan-cluster tsan-cluster chaos memory upgrade storage perf packages soak)
 
 STAGES=() SEED="" MINUTES=30 FROM=() KEEP=0 FAIL_FAST=0 LEVEL=""
 while [[ $# -gt 0 ]]; do
@@ -61,7 +67,7 @@ while [[ $# -gt 0 ]]; do
     --keep) KEEP=1 ;;
     --fail-fast) FAIL_FAST=1 ;;
     --list) for l in quick standard full soak; do eval "echo \"$l: \${L_$l[*]}\""; done; exit 0 ;;
-    -h|--help) sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) if [[ " ${ALL_STAGES[*]} " == *" $1 "* ]]; then STAGES+=("$1"); else echo "unknown stage or option: $1 (--help)" >&2; exit 2; fi ;;
   esac
   shift
@@ -127,9 +133,10 @@ dev() {
 beds_down() {
   docker compose -f docker-compose.yml --profile test down -v --remove-orphans -t 5 >/dev/null 2>&1
   docker compose -f docker-compose.cluster.yml --profile test --profile monitoring down -v --remove-orphans -t 5 >/dev/null 2>&1
+  docker compose -f tests/limits/compose.yml --profile test --profile stock down -v --remove-orphans -t 5 >/dev/null 2>&1
 }
 
-# bed_up single|cluster|cluster6 [override.yml]: a fresh bed; sets BED and COMPOSE.
+# bed_up single|cluster|cluster6|cluster10 [override.yml]: a fresh bed; sets BED and COMPOSE.
 bed_up() {
   beds_down
   BED=$1
@@ -140,6 +147,7 @@ bed_up() {
     profile=(--profile monitoring)
     want=12
     [[ $BED == cluster6 ]] && { COMPOSE+=(-f docker-compose.cluster6.yml); want=24; }
+    [[ $BED == cluster10 ]] && { COMPOSE+=(-f docker-compose.cluster10.yml); want=40; }
   fi
   [[ -n ${2:-} ]] && COMPOSE+=(-f "$2")
   "${COMPOSE[@]}" "${profile[@]}" up -d --wait 2>&1 | grep -iE "error|unhealthy|exited" | head -5
@@ -195,10 +203,12 @@ stage_static() {
   ck() { local what=$1; shift; if "$@" > "$OUT/$STAGE/ck.log" 2>&1; then echo "  ok    $what"; else echo "  FAIL  $what"; sed 's/^/        /' "$OUT/$STAGE/ck.log" | head -15; rc=1; fi; }
 
   ck "CHANGELOG.md has a section for $RELEASE" grep -q "^## $RELEASE\$" CHANGELOG.md
-  ck "shell scripts parse" bash -c 'for f in *.sh tools/*.sh packaging/*.sh tests/upgrade/*.sh; do bash -n "$f" || exit 1; done'
+  ck "shell scripts parse" bash -c 'for f in *.sh tools/*.sh packaging/*.sh tests/upgrade/*.sh tests/limits/*.sh; do bash -n "$f" || exit 1; done'
   ck "compose files and overrides are valid" bash -c '
     docker compose -f docker-compose.yml config -q && docker compose -f docker-compose.cluster.yml config -q &&
     docker compose -f docker-compose.cluster.yml -f docker-compose.cluster6.yml config -q &&
+    docker compose -f docker-compose.cluster.yml -f docker-compose.cluster10.yml config -q &&
+    docker compose -f tests/limits/compose.yml --profile test --profile stock config -q &&
     for k in asan tsan; do
       docker compose -f docker-compose.yml -f tests/san/single-$k.yml config -q &&
       docker compose -f docker-compose.cluster.yml -f tests/san/cluster-$k.yml config -q || exit 1
@@ -225,7 +235,7 @@ stage_static() {
   if docker image inspect aerospike-ce-xdr-tests:latest >/dev/null 2>&1; then
     ck "tests and tools parse, the suite collects" docker run --rm --name "aerospike-ce-xdr-verify-collect-$$" \
       -u "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$ROOT:/repo:ro" -w /repo/tests aerospike-ce-xdr-tests:latest \
-      sh -c 'python -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" /repo/tools/*.py /repo/tests/*.py && pytest -p no:cacheprovider --collect-only -q | tail -1'
+      sh -c 'python -c "import ast,sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" /repo/tools/*.py /repo/tests/*.py /repo/tests/limits/*.py && pytest -p no:cacheprovider --collect-only -q | tail -1'
     note "$(tail -1 "$OUT/$STAGE/ck.log")"
   else
     echo "  skip  test image not built yet (the build stage does it)"
@@ -289,6 +299,23 @@ stage_single()      { local rc=0; suite single -- -s || rc=1; bed_logs || rc=1; 
 stage_single_fast() { local rc=0; suite single -- -m "not slow" || rc=1; bed_logs || rc=1; return $rc; }
 stage_cluster()     { local rc=0; suite cluster -- -s || rc=1; bed_logs || rc=1; return $rc; }
 stage_cluster6()    { local rc=0; suite cluster6 -- -s || rc=1; bed_logs || rc=1; return $rc; }
+stage_cluster10()   { local rc=0; suite cluster10 -- -s || rc=1; bed_logs || rc=1; return $rc; }
+
+# The control on stock CE needs its image (a server build on first use): always
+# before a release - with the way from a stock CE cluster of eight to ten
+# nodes - otherwise when the image is already there.
+stage_limits() {
+  local rc=0 args=()
+  if [[ $LEVEL == full ]]; then
+    args=(--stock --grow)
+  elif docker image inspect aerospike-ce-xdr-server:stock >/dev/null 2>&1; then
+    args=(--stock)
+  fi
+  beds_down
+  OUT="$OUT/$STAGE/run" tests/limits/limits.sh "${args[@]}" || rc=1
+  note "$(cat "$OUT/$STAGE/run/result.txt" 2>/dev/null)"
+  return $rc
+}
 
 sanitizer() { # asan|tsan single|cluster
   local kind=$1 bed=$2 rc=0

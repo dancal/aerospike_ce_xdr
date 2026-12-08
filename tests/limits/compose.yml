@@ -1,0 +1,86 @@
+# Nine server nodes for tests/limits/limits.sh - one more than a Community
+# Edition cluster holds; no daemons (XDR is not what is tested here). Nothing is
+# published on host ports.
+name: aerospike-ce-xdr-limits
+
+x-server: &server
+  image: aerospike-ce-xdr-server:latest
+  restart: "no"
+  volumes:
+    - ./aerospike.conf:/etc/aerospike/aerospike.conf:ro
+  healthcheck:
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/3000"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+  networks: [aerospike-ce-xdr-limits-net]
+
+services:
+  limits-n1:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n1
+    hostname: limits-n1
+
+  limits-n2:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n2
+    hostname: limits-n2
+
+  limits-n3:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n3
+    hostname: limits-n3
+
+  limits-n4:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n4
+    hostname: limits-n4
+
+  limits-n5:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n5
+    hostname: limits-n5
+
+  limits-n6:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n6
+    hostname: limits-n6
+
+  limits-n7:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n7
+    hostname: limits-n7
+
+  limits-n8:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n8
+    hostname: limits-n8
+
+  limits-n9:
+    <<: *server
+    container_name: aerospike-ce-xdr-limits-n9
+    hostname: limits-n9
+
+  # limits.sh --stock: Aerospike CE as published (tools/build_ref.sh stock) on a
+  # variant of the file.
+  stock:
+    <<: *server
+    image: aerospike-ce-xdr-server:stock
+    container_name: aerospike-ce-xdr-limits-stock
+    hostname: limits-stock
+    profiles: [stock]
+    volumes:
+      - ${LIMITS_STOCK_CONF:-./aerospike.conf}:/etc/aerospike/aerospike.conf:ro
+
+  check:
+    image: aerospike-ce-xdr-tests:latest
+    container_name: aerospike-ce-xdr-limits-check
+    profiles: [test]
+    networks: [aerospike-ce-xdr-limits-net]
+    volumes:
+      - ./check.py:/check.py:ro
+    entrypoint: ["python3", "/check.py"]
+
+networks:
+  aerospike-ce-xdr-limits-net:
+    name: aerospike-ce-xdr-limits-net

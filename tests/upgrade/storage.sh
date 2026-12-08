@@ -26,6 +26,9 @@
 # (./build_server.sh, docker compose build); builds the stock CE image
 # and the previous release's (tools/build_ref.sh stock / prev) on first use.
 set -uo pipefail
+# A relative OUT is the caller's, not this repository's (and compose takes a
+# relative bind source without "./" for a volume name).
+[[ -n ${OUT:-} ]] && OUT=$(realpath -ms "$OUT")
 cd "$(dirname "$0")/../.."
 ROOT=$PWD
 SEED=${SEED:-$(( (RANDOM << 15 | RANDOM) + 1 ))}
@@ -121,8 +124,11 @@ stock_refuses() {
   for i in $(seq 1 30); do
     state=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' aerospike-ce-xdr-server-dc1)
     case $state in
-      exited*) docker logs aerospike-ce-xdr-server-dc1 2>&1 | grep -m1 "single-bin" && return 0
-               echo "stock CE exited, but not for the device mark:"; docker logs aerospike-ce-xdr-server-dc1 2>&1 | tail -5; return 1 ;;
+      # The log goes to a file first: "docker logs | grep -m1" ends the
+      # pipeline early, and under pipefail that fails a check that matched.
+      exited*) docker logs aerospike-ce-xdr-server-dc1 > "$OUT/stock-refuses.log" 2>&1
+               grep -m1 "single-bin" "$OUT/stock-refuses.log" && return 0
+               echo "stock CE exited, but not for the device mark:"; tail -5 "$OUT/stock-refuses.log"; return 1 ;;
       *healthy) [[ $state == *unhealthy ]] || {
                   echo "stock CE STARTED on the file of an XDR namespace:"
                   docker logs aerospike-ce-xdr-server-dc1 2>&1 | grep -c "bad flat record" | sed 's/$/ records it could not read (older copies are served instead)/'

@@ -1,3 +1,17 @@
+diff --git a/as/include/base/cfg.h b/as/include/base/cfg.h
+index 2ebabe9e..62ea99c7 100644
+--- a/as/include/base/cfg.h
++++ b/as/include/base/cfg.h
+@@ -58,7 +58,8 @@ struct as_namespace_s;
+ //
+ 
+ #ifndef AS_NAMESPACE_SZ
+-#define AS_NAMESPACE_SZ 2
++// CE XDR - 32 namespaces, not the Community Edition's 2.
++#define AS_NAMESPACE_SZ 32
+ #endif
+ 
+ #define NO_NS_IX AS_NAMESPACE_SZ
 diff --git a/as/include/base/xdr_ext.h b/as/include/base/xdr_ext.h
 new file mode 100644
 index 00000000..d7a2544e
@@ -189,6 +203,36 @@ index 00000000..d7a2544e
 +} xdr_ext_write_ctx;
 +
 +extern __thread xdr_ext_write_ctx g_xdr_wctx;
+diff --git a/as/include/fabric/hb.h b/as/include/fabric/hb.h
+index f15360f0..b60709b9 100644
+--- a/as/include/fabric/hb.h
++++ b/as/include/fabric/hb.h
+@@ -36,7 +36,9 @@
+  * Maximum number of nodes in a cluster.
+  */
+ #ifndef AS_CLUSTER_SZ
+-#define AS_CLUSTER_SZ 8
++// CE XDR - 256 nodes, not the Community Edition's 8. A power of two, at most
++// 256 (succession list indexes are uint8_t).
++#define AS_CLUSTER_SZ 256
+ #endif
+ 
+ /**
+diff --git a/as/include/storage/storage.h b/as/include/storage/storage.h
+index 73465587..1b54df83 100644
+--- a/as/include/storage/storage.h
++++ b/as/include/storage/storage.h
+@@ -51,7 +51,9 @@ struct drv_ssd_s;
+ //
+ 
+ #ifndef AS_NODE_STORAGE_SZ
+-#define AS_NODE_STORAGE_SZ (5L * 1024 * 1024 * 1024 * 1024 / 8)
++// CE XDR - 0: no limit on a node's storage (the Community Edition's was
++// 5 TiB / 8 of unique data per node - as_storage_init() checks it).
++#define AS_NODE_STORAGE_SZ 0
+ #endif
+ 
+ typedef enum {
 diff --git a/as/src/Makefile b/as/src/Makefile
 index e6b3eebb..b599c06c 100644
 --- a/as/src/Makefile
@@ -1808,6 +1852,21 @@ index 00000000..d430ec55
 +	cf_info(AS_XDR, "{%s} conflict-resolve-writes is off - dropped %lu bin cemeteries left from when it was on",
 +			ns->name, n);
 +}
+diff --git a/as/src/fabric/hb.c b/as/src/fabric/hb.c
+index ea39e8f2..efafd3f8 100644
+--- a/as/src/fabric/hb.c
++++ b/as/src/fabric/hb.c
+@@ -435,7 +435,9 @@
+ #define MSG_BUFFER_MAX_SIZE (10 * 1024 * 1024)
+ 
+ #ifndef ASC
+-#define ASC (2 << 2)
++// CE XDR - the heartbeat's own bound on the cluster size (was 2 << 2)
++// follows AS_CLUSTER_SZ.
++#define ASC AS_CLUSTER_SZ
+ #endif
+ 
+ /**
 diff --git a/as/src/storage/drv_common_ce.c b/as/src/storage/drv_common_ce.c
 index eb106965..6d563ac5 100644
 --- a/as/src/storage/drv_common_ce.c

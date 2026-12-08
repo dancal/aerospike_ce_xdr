@@ -1,7 +1,8 @@
 # Verify every push and pull request with ./verify.sh quick: static checks
 # (patch / version / documentation consistency), the daemon's unit tests and
 # codec fuzzer under ASan/UBSan, the patched server and the daemon built from
-# this tree, and the fast suite on the single-node bed.
+# this tree, nine nodes beyond the Community Edition's limits in one cluster,
+# and the fast suite on the single-node bed.
 #
 #   Actions > ci > Run workflow, level "standard" or "full" (or stage names)
 #   for the longer levels - they are meant to be run before a release.

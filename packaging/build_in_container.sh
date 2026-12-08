@@ -156,7 +156,9 @@ Description: Aerospike CE $SERVER_VERSION server with the CE XDR patch
  (aerospike-ce-xdr $PV): change ring, bin-level LWW stamps, delete
  tombstones and the loopback control commands used by the aerospike-ce-xdr
  replication daemon. Namespaces without 'conflict-resolve-writes true'
- behave exactly like stock CE. Replaces aerospike-server-community.
+ behave exactly like stock CE. The Community Edition's limits are raised:
+ 256 nodes in a cluster, 32 namespaces, no limit on a node's storage.
+ Replaces aerospike-server-community.
 EOF
   printf '%s\n' /etc/aerospike/aerospike.conf /etc/sysconfig/aerospike > "$S/DEBIAN/conffiles"
   install -pm 755 "$SRC/pkg/deb/postinst.server" "$S/DEBIAN/postinst"
@@ -251,7 +253,8 @@ Aerospike Community Edition $SERVER_VERSION built with patches/ce-xdr.patch
 (aerospike-ce-xdr $PV): change ring, bin-level LWW stamps, delete
 tombstones and the loopback control commands used by the aerospike-ce-xdr
 replication daemon. Namespaces without 'conflict-resolve-writes true'
-behave exactly like stock CE.
+behave exactly like stock CE. The Community Edition's limits are raised:
+256 nodes in a cluster, 32 namespaces, no limit on a node's storage.
 
 %install
 cp -a $S/. %{buildroot}/

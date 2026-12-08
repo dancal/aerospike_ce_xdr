@@ -1,0 +1,328 @@
+# 10 nodes per DC: adds n4..n10 to both clusters of docker-compose.cluster.yml
+# (same project, same network, RF 2) - more than the Community Edition's 8
+# nodes, and 3 namespaces where it allows 2 (config/cluster10/). Every daemon
+# lists all ten remote daemons; Prometheus scrapes all twenty.
+#
+#   B="-f docker-compose.cluster.yml -f docker-compose.cluster10.yml"
+#   docker compose $B --profile monitoring up -d --wait
+#   docker compose $B --profile test run --rm tests            # CLUSTER_NODES=10
+#   docker compose $B --profile test --profile monitoring down
+#
+# ./verify.sh cluster10 runs the suite (slow tests and chaos included) on it.
+x-server: &server
+  image: aerospike-ce-xdr-server:latest
+  restart: "no"
+  environment:
+    CE_XDR_RING_ENTRIES: "${CE_XDR_RING_ENTRIES:-1048576}"
+    CE_XDR_SCAN_MAX: "${CE_XDR_SCAN_MAX:-2}"
+  healthcheck:
+    test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/3000"]
+    interval: 2s
+    timeout: 2s
+    retries: 30
+  networks: [aerospike-ce-xdr-cluster-net]
+
+x-daemon: &daemon
+  image: aerospike-ce-xdr-daemon:latest
+  restart: unless-stopped
+
+services:
+  server-dc1-n1:
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n1:
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n2:
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n2:
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n3:
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n3:
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n4:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n4
+    hostname: server-dc1-n4
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n4:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n4
+    network_mode: "service:server-dc1-n4"
+    depends_on:
+      server-dc1-n4: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n5:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n5
+    hostname: server-dc1-n5
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n5:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n5
+    network_mode: "service:server-dc1-n5"
+    depends_on:
+      server-dc1-n5: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n6:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n6
+    hostname: server-dc1-n6
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n6:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n6
+    network_mode: "service:server-dc1-n6"
+    depends_on:
+      server-dc1-n6: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n7:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n7
+    hostname: server-dc1-n7
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n7:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n7
+    network_mode: "service:server-dc1-n7"
+    depends_on:
+      server-dc1-n7: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n8:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n8
+    hostname: server-dc1-n8
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n8:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n8
+    network_mode: "service:server-dc1-n8"
+    depends_on:
+      server-dc1-n8: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n9:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n9
+    hostname: server-dc1-n9
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n9:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n9
+    network_mode: "service:server-dc1-n9"
+    depends_on:
+      server-dc1-n9: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc1-n10:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc1-n10
+    hostname: server-dc1-n10
+    volumes:
+      - ./config/cluster10/dc1/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc1-n10:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc1-n10
+    network_mode: "service:server-dc1-n10"
+    depends_on:
+      server-dc1-n10: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n1:
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n1:
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n2:
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n2:
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n3:
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n3:
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n4:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n4
+    hostname: server-dc2-n4
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n4:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n4
+    network_mode: "service:server-dc2-n4"
+    depends_on:
+      server-dc2-n4: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n5:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n5
+    hostname: server-dc2-n5
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n5:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n5
+    network_mode: "service:server-dc2-n5"
+    depends_on:
+      server-dc2-n5: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n6:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n6
+    hostname: server-dc2-n6
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n6:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n6
+    network_mode: "service:server-dc2-n6"
+    depends_on:
+      server-dc2-n6: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n7:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n7
+    hostname: server-dc2-n7
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n7:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n7
+    network_mode: "service:server-dc2-n7"
+    depends_on:
+      server-dc2-n7: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n8:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n8
+    hostname: server-dc2-n8
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n8:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n8
+    network_mode: "service:server-dc2-n8"
+    depends_on:
+      server-dc2-n8: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n9:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n9
+    hostname: server-dc2-n9
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n9:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n9
+    network_mode: "service:server-dc2-n9"
+    depends_on:
+      server-dc2-n9: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  server-dc2-n10:
+    <<: *server
+    container_name: aerospike-ce-xdr-cluster-server-dc2-n10
+    hostname: server-dc2-n10
+    volumes:
+      - ./config/cluster10/dc2/aerospike.conf:/etc/aerospike/aerospike.conf:ro
+
+  daemon-dc2-n10:
+    <<: *daemon
+    container_name: aerospike-ce-xdr-cluster-daemon-dc2-n10
+    network_mode: "service:server-dc2-n10"
+    depends_on:
+      server-dc2-n10: { condition: service_healthy }
+    volumes:
+      - ./config/cluster10/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
+
+  tests:
+    environment:
+      CLUSTER_NODES: "10"
+
+  prometheus:
+    volumes:
+      - ./monitoring/prometheus.cluster10.yml:/etc/prometheus/prometheus.yml:ro

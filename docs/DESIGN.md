@@ -1,6 +1,6 @@
 # aerospike-ce-xdr 설계서 (구현 기준)
 
-이 문서는 **지금 구현되어 있는 설계**를 설명한다. 대상 버전은 `VERSION` 8.1.2.5-3(CE 8.1.2.5, 패키지 리비전 3)다.
+이 문서는 **지금 구현되어 있는 설계**를 설명한다. 대상 버전은 `VERSION` 8.1.2.5-4(CE 8.1.2.5, 패키지 리비전 4)다.
 
 - 조사 결과와 원래 개발 계획은 [`reports/에어로스파이크 엔터프라이즈 XDR 기능 분석.md`](../reports/에어로스파이크%20엔터프라이즈%20XDR%20기능%20분석.md)에 있다. 계획과 구현이 다른 점은 그 보고서의 Part D와 이 문서 13장에 정리했다.
 - 빌드, 테스트, 운영, 성능은 [README](../README.md)에서 다룬다.
@@ -33,6 +33,7 @@
 | 삭제 | **가능한 한 보장**한다. 모든 삭제를 tombstone(delete floor)으로 남기고, 양쪽 DC가 모두 반영한 것이 확인된 뒤에만 회수한다. |
 | 구조 | 서버에는 최소 패치만 넣고, 전송은 노드마다 붙는 **별도 데몬 `aerospike-ce-xdr`(C++17, 외부 의존성 없음)**이 맡는다. |
 | 클러스터 | DC당 N대 클러스터를 지원한다. 노드마다 데몬 1개를 두고, 각 데몬은 자기 노드가 master인 변경만 보낸다. |
+| CE 제한 | 서버 패치가 CE 빌드의 제한을 올린다: 클러스터 256노드(CE 8), namespace 32개(CE 2), 노드당 저장 용량 제한 없음(CE 5 TiB ÷ 8). 그 밖의 EE 기능(rack-aware, fast restart, 압축 등)은 대상이 아니다. |
 | 범위 밖 | Strong Consistency 모드, truncate와 eviction 전파, 카운터와 CDT의 동시 연산 병합(CRDT), 데몬 간 TLS |
 
 ## 2. 전체 구성
@@ -139,7 +140,7 @@ DC2 daemon ──BATCH_ACK──▶ DC1 daemon: 9. LST advances, checkpoint in _
 
 LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동시 연산에서는 한쪽 결과가 사라진다. 결과는 결정적이라 두 DC가 같은 값을 남긴다.
 
-## 5. 서버 패치 (`patches/ce-xdr.patch`, 18개 파일)
+## 5. 서버 패치 (`patches/ce-xdr.patch`, 22개 파일)
 
 | 파일 | 변경 |
 |---|---|
@@ -153,12 +154,13 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 | `as/src/base/cfg.c`, `cfg_info.c` | `xdr { src-id }`, `conflict-resolve-writes`, `xdr-tomb-raider-period` 허용. 서버의 `dc` 컨텍스트는 거부한다. XDR ns의 `conflict-resolution-policy`를 `generation`으로 바꾸는 동적 설정은 거부한다. |
 | `as/src/base/xdr_ce.c` | 훅을 xdr_ext에 연결한다. XDR로 들어온 쓰기는 링에 넣지 않는다(루프 방지). |
 | `as/src/Makefile` | `xdr_ext.c` 빌드 |
+| `as/include/fabric/hb.h`, `as/src/fabric/hb.c`, `as/include/base/cfg.h`, `as/include/storage/storage.h` | **CE 빌드 제한 해제**(XDR과는 별개). 네 상수 모두 `#ifndef`로 감싼 컴파일 상수다. `AS_CLUSTER_SZ` 8 → 256(클러스터 노드 수이자 mesh seed 수. 2의 거듭제곱이고 succession 인덱스가 `uint8_t`라 256이 상한), heartbeat가 따로 가진 상한 `ASC`(`2 << 2`) → `AS_CLUSTER_SZ`, `AS_NAMESPACE_SZ` 2 → 32, `AS_NODE_STORAGE_SZ` 5 TiB ÷ 8 → 0(기동할 때의 "Community Edition limit exceeded" 검사를 하지 않는다). `ASC`를 빼면 9번째 노드가 heartbeat 단계에서 무시된다. |
 
 기동 검사:
 - `conflict-resolve-writes true`인 namespace가 있는데 `src-id`가 없으면 기동하지 않는다.
 - XDR ns에 eviction이 설정되어 있어도 기동하지 않는다.
 - XDR ns의 `conflict-resolution-policy`는 `last-update-time`으로 고정한다(설정값과 무관). 클러스터 안의 migration과 duplicate resolution도 더 늦은 버전이 이기게 하기 위해서다. cold start와 replica 쓰기는 순정 CE도 이미 LUT 기준이다. 순정 기본값 `generation`이면, 영속 노드가 빠져 있는 사이 삭제 → cemetery 회수 → 재생성된 레코드에 대해 복귀한 노드의 옛 사본(generation이 더 큼)이 이겨서 이 DC만 옛 값으로 되돌아가고, 그 변경은 링에 들어가지 않으므로 다른 DC와 영구히 어긋난다. 레코드 LUT는 로컬 쓰기에서 `max(now, last+1)`, XDR 쓰기에서 `max(기존, 들어온 값)`이라 뒤로 가지 않는다. LUT가 같으면 generation으로 가린다(XDR 쓰기가 LUT를 올리지 않고 bin만 바꾼 경우).
-- XDR ns가 없으면 링도 만들지 않으므로 **stock CE와 똑같이 동작**한다.
+- XDR ns가 없으면 링도 만들지 않으므로 **stock CE와 똑같이 동작**한다(위의 제한 세 가지만 다르다).
 
 ## 6. 서버 ↔ 데몬 제어 프로토콜
 
@@ -395,7 +397,7 @@ UDF 삭제는 floor 없이 bin tombstone만 남긴다. batch 삭제와 내부 �
 ### 12.1 패키지와 설치되는 것
 
 ```
-aerospike-ce-xdr-server-8.1.2.5-3-<distro>        aerospike-ce-xdr-8.1.2.5-3-<distro>
+aerospike-ce-xdr-server-8.1.2.5-4-<distro>        aerospike-ce-xdr-8.1.2.5-4-<distro>
  ├ /usr/bin/asd (patched), asd-coldstart           ├ /usr/bin/aerospike-ce-xdr
  ├ /usr/lib/systemd/system/aerospike.service       ├ /usr/lib/systemd/system/aerospike-ce-xdr.service
  ├ /etc/aerospike/aerospike.conf        (conffile) │    (DynamicUser, After=aerospike.service, not enabled)
@@ -431,7 +433,7 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
    version check ─▶ build+smoke × {ubuntu22.04, ubuntu24.04, debian12, el9} ─▶ GitHub Release
 ```
 
-릴리스 전에는 `./verify.sh full`을 통과시킨다(README 2.1절). 정적 일치 검사, 단위 테스트와 퍼저, 세 베드(단일, 3+3, 6+6)의 스위트, sanitizer 데몬으로 같은 스위트, 무작위 장애 + 오라클, 메모리, 이전 릴리스에서의 롤링 업그레이드, 데이터 파일 호환, 성능, 패키지를 단계별로 돌린다. push와 PR마다 `.github/workflows/ci.yml`이 `quick` 레벨을 돌린다.
+릴리스 전에는 `./verify.sh full`을 통과시킨다(README 2.1절). 정적 일치 검사, 단위 테스트와 퍼저, CE 제한을 넘는 구성(9노드, namespace 3개, 노드당 4 TiB)과 순정 CE 대조·순정 CE 클러스터에서의 확장, 네 베드(단일, 3+3, 6+6, 10+10)의 스위트, sanitizer 데몬으로 같은 스위트, 무작위 장애 + 오라클, 메모리, 이전 릴리스에서의 롤링 업그레이드, 데이터 파일 호환, 성능, 패키지를 단계별로 돌린다. push와 PR마다 `.github/workflows/ci.yml`이 `quick` 레벨을 돌린다.
 
 ## 13. 설계 결정 기록
 
@@ -445,8 +447,9 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
 | void-time | 레코드 LUT LWW(동률만 max-merge) | 처음 계획은 max-merge였다. TTL 단축이 전파되지 않는 문제가 장시간 단절 테스트에서 드러나 바꿨다. |
 | XDR 적용 LUT | 원본 rec-lut 유지 | 적용 시각을 쓰면 클러스터에서 TTL LWW 비교가 전송 지연에 좌우됐다(flaky 테스트로 발견). |
 | 링 | namespace당 1개, master만, 메모리 | replica 링과 인계 판정(`lost_upto_lut ≤ LST`) 대신 "인계 = floor부터 스캔"으로 단순화했다. 정확성은 SCAN이 보장한다. |
-| 진행 저장소 | 같은 ns의 예약 set `_ce_xdr` | 복제와 내구성을 공짜로 얻고, CE의 namespace 2개 제한을 쓰지 않는다. SMD는 쓰지 않는다. |
+| 진행 저장소 | 같은 ns의 예약 set `_ce_xdr` | 복제와 내구성을 공짜로 얻고, namespace를 따로 쓰지 않는다(설계 당시 CE는 namespace가 2개까지였다). SMD는 쓰지 않는다. |
 | 클러스터 epoch | `_ce_xdr`의 create-only 무작위 값 | 노드 epoch을 쓰면 원격 노드 하나가 재시작할 때마다 전량 재전송이 일어났다. |
+| CE 제한 | 서버 패치에서 상수를 올린다(256노드, namespace 32개, 용량 무제한). 빌드 옵션으로 나누지 않는다 | 제한은 값만 바꾸면 되는 컴파일 상수다. 빌드가 하나여야 검증하는 대상도 하나다. 256은 서버 자료구조가 담는 최대다. 한도를 넘긴 클러스터는 순정 CE로 돌아갈 수 없지만, XDR ns의 파일도 이미 그렇다(장치 표식). |
 | 메트릭 포트 | 9146 | 공식 aerospike-prometheus-exporter(9145)와 충돌하지 않게 했다. |
 | 버전 | CE 버전 하나(`VERSION`) | 릴리스 버전을 따로 두면 헷갈린다(사용자 결정). |
 | 서버 패키지 이름 | `aerospike-ce-xdr-server`(stock 대체) | stock 업그레이드가 패치 서버를 조용히 덮어쓰지 못하게 했다. |

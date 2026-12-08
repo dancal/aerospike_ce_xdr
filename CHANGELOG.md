@@ -4,6 +4,65 @@ Versions are the Aerospike CE version the release is built from, plus an
 optional package revision (`VERSION`). `packaging/release_notes.sh` puts the
 section of the released version into the GitHub Release notes.
 
+## 8.1.2.5-4
+
+The Community Edition's limits on a cluster are lifted. The daemon is the
+same as in 8.1.2.5-3.
+
+### Changed
+
+- **No Community Edition limits.** They are compile-time constants of the
+  server; the patch raises them:
+
+  | | Aerospike CE | this release |
+  |---|---|---|
+  | nodes in a cluster (and `mesh-seed-address-port` lines) | 8 | 256 |
+  | namespaces | 2 | 32 |
+  | a node's storage - "unique data": device or file size / (2 x replication factor), summed over its namespaces, checked at start | 5 TiB / 8 = 640 GiB | no limit |
+
+  256 nodes is the most the server's cluster structures hold. A node uses
+  more memory for it: 39 MB of heap with one namespace, 64 MB of resident
+  memory with two (measured).
+
+  Nothing else changes. The server is still the Community Edition: no rack
+  awareness, no uniform balance, no compression, and no fast restart - a
+  restart is a cold start that reads the whole device, so the more a node
+  stores, the longer it is away (see `departed-safe-grace-ms`). And
+  aerospike-ce-xdr still ships one namespace per daemon.
+
+### Added
+
+- `./verify.sh limits` (`tests/limits/`, in every level): nine nodes with 9
+  mesh seeds, 3 namespaces and 4 TiB of (sparse) device files each form one
+  cluster and serve all three namespaces. The control: Aerospike CE as
+  published refuses the same configuration for the seeds, for the namespaces
+  and for the storage, each alone. In `full`, the way out of a stock CE
+  cluster at its limit (`limits.sh --grow`): eight stock CE nodes with data
+  are replaced by this server one at a time, then nodes nine and ten join -
+  every record is there at each step.
+- A 10 + 10 node bed with 3 namespaces (`docker-compose.cluster10.yml`,
+  `config/cluster10/`) and `./verify.sh cluster10` (in `full`): the whole
+  suite - replication, faults, node restarts, chaos - on clusters larger than
+  the Community Edition allows (`tests/test_limits.py`).
+
+### Upgrading
+
+- **From 8.1.2.5-3**: rolling, node by node; nodes of both releases form one
+  cluster and the links between the DCs replicate throughout (same daemon,
+  same protocol). Tested by `tests/upgrade/upgrade.sh`.
+- **From stock CE** (no XDR namespace yet): rolling as well - stock CE nodes
+  and nodes of this server form one cluster (`limits.sh --grow`). Turn XDR
+  on afterwards.
+- **Go beyond the limits only after every node of the cluster runs this
+  release.** A node of an earlier release (or stock CE) ignores a ninth
+  node - it logs `exceeding maximum supported cluster size 8`, the ninth
+  stays out and the eight are not disturbed - and does not start on a
+  configuration with more than 8 `mesh-seed-address-port` lines, more than 2
+  namespaces or storage above the limit.
+- **There is no way back from beyond the limits**: a cluster of more than 8
+  nodes, or nodes with more than 2 namespaces or more storage than the
+  limit, cannot be run by 8.1.2.5-3 or by stock CE again.
+
 ## 8.1.2.5-3
 
 Hardening release: persistent storage, large records, clean shutdown, the

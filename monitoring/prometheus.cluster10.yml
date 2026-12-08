@@ -1,0 +1,34 @@
+# Prometheus for the local cluster test bed (docker-compose.cluster.yml + docker-compose.cluster10.yml,
+# profile "monitoring"). No host port is published - query it from the
+# cluster network (e.g. the tests container).
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: aerospike-ce-xdr
+    static_configs:
+      - targets:
+          - server-dc1-n1:9146
+          - server-dc1-n2:9146
+          - server-dc1-n3:9146
+          - server-dc1-n4:9146
+          - server-dc1-n5:9146
+          - server-dc1-n6:9146
+          - server-dc1-n7:9146
+          - server-dc1-n8:9146
+          - server-dc1-n9:9146
+          - server-dc1-n10:9146
+          - server-dc2-n1:9146
+          - server-dc2-n2:9146
+          - server-dc2-n3:9146
+          - server-dc2-n4:9146
+          - server-dc2-n5:9146
+          - server-dc2-n6:9146
+          - server-dc2-n7:9146
+          - server-dc2-n8:9146
+          - server-dc2-n9:9146
+          - server-dc2-n10:9146
