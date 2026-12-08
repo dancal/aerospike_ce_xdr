@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -78,6 +79,7 @@ struct PeerState {
 	std::atomic<uint64_t> n_connects{ 0 };
 	std::atomic<uint64_t> n_delta_records{ 0 }; // shipped with changed bins only
 	std::atomic<uint64_t> n_need_full{ 0 };     // ... re-shipped in full (absent at peer)
+	std::atomic<uint64_t> n_read_errors{ 0 };   // local records that could not be read
 	std::atomic<uint32_t> streams{ 0 };         // connected streams
 	std::atomic<bool> link_tls{ false };
 	std::atomic<bool> link_zstd{ false };
@@ -105,6 +107,7 @@ struct ReceiverStats {
 	std::atomic<uint64_t> n_lost{ 0 };
 	std::atomic<uint64_t> n_skipped{ 0 };
 	std::atomic<uint64_t> n_failed{ 0 };
+	std::atomic<uint64_t> n_abandoned{ 0 };    // not applied - their connection was gone
 	std::atomic<uint64_t> n_connections{ 0 };
 	std::atomic<uint64_t> n_active{ 0 };
 	std::atomic<uint64_t> n_need_full{ 0 };    // delta records absent here
@@ -114,6 +117,7 @@ struct ReceiverStats {
 	std::atomic<uint64_t> n_rejected_addr{ 0 }; // not in peer-allow
 	std::atomic<uint64_t> n_rejected_tls{ 0 };  // handshake / certificate
 	std::atomic<uint64_t> n_rejected_hello{ 0 };
+	std::atomic<uint64_t> n_rejected_limit{ 0 }; // over max-connections
 	ByteCounters bytes;                         // inbound links
 };
 
@@ -123,11 +127,17 @@ struct ApplyJob {
 	std::atomic<size_t> next{ 0 };
 	std::atomic<size_t> done{ 0 };
 	std::atomic<uint32_t> applied{ 0 }, lost{ 0 }, skipped{ 0 }, failed{ 0 };
+	std::atomic<uint32_t> abandoned{ 0 }; // of failed: not tried (cancelled)
 	std::mutex nf_lock;
 	std::vector<Digest> need_full;
+	// Set when the connection that sent the batch is gone: nobody waits for
+	// the result (the sender ships again), so the rest is not applied.
+	std::shared_ptr<std::atomic<bool>> cancel;
 
+	bool cancelled() const { return cancel && cancel->load(); }
 	void finish();
-	void wait();
+	// False if it gave up - cancelled, or the daemon is stopping.
+	bool wait();
 
 private:
 	std::mutex m;
@@ -138,6 +148,7 @@ private:
 class ApplyPool {
 public:
 	void start(const Config& cfg, const Router* router, ReceiverStats* stats);
+	void stop(); // joins the workers (g_stop is set)
 	void submit(const std::shared_ptr<ApplyJob>& job);
 	size_t queued();
 
@@ -186,6 +197,20 @@ private:
 	void connection_main(int fd, std::string from);
 	void admin_main();
 	void admin_conn(int fd);
+
+	// Inbound connections (peer and admin): each runs in its own detached
+	// thread, registered here so a stop can unblock and wait for them.
+	struct InConn {
+		Conn* conn = nullptr;
+		std::atomic<bool> peer{ false };      // said HELLO
+		std::atomic<uint64_t> last_rx{ 0 };   // mono ms of the last frame
+	};
+	bool conn_slot(size_t limit);     // a thread's slot (false - none left)
+	void conn_release();              // ... returned, as the thread's last act
+	bool conn_begin(InConn* ic);      // false - stopping
+	void conn_end(InConn* ic);
+	void stop_connections();
+	uint64_t inbound_max_idle_ms();
 	void publisher_main();
 	void metrics_main();
 
@@ -195,28 +220,31 @@ private:
 	bool open_stream(PeerState* peer, const PeerAddr& a, bool first,
 			std::unique_ptr<Conn>& out, uint64_t& remote_epoch);
 	// since - ship only the bins this DC stamped at or after it (0 - all).
+	// full_round - these are records the peer asked for in full.
 	bool ship_digests(PeerState* peer, Link& link, LocalClient& lc,
 			const std::vector<Digest>& digests, bool all_bins, uint64_t since,
-			std::vector<Digest>* missing);
+			std::vector<Digest>* missing, bool full_round = false);
 	struct Inflight {
 		uint64_t id;
 		size_t stream;
 		size_t n_recs;
 		uint64_t n_bins;
-		uint64_t gen; // acked-cache generation when the batch was built
+		size_t bytes; // encoded batch
+		uint64_t gen; // acked-cache generation the batch's floors were chosen under
 		std::vector<std::pair<Digest, uint64_t>> upto; // digest, newest bin stamp
 	};
 	uint64_t acked_gen(PeerState* peer) const;
 
 	bool send_batch(PeerState* peer, Link& link, const std::vector<RecMeta>& recs,
-			std::deque<Inflight>& inflight);
+			uint64_t gen, std::deque<Inflight>& inflight);
 	bool wait_ack(PeerState* peer, Link& link, std::deque<Inflight>& inflight,
 			std::vector<Digest>& need_full);
 	bool recover(PeerState* peer, Link& link, LocalClient& lc, uint64_t& seq,
 			uint64_t& epoch, bool& need_recovery);
+	// since - scan filter (record LUT); delta_floor - as ship_digests' since.
 	bool scan_ship(PeerState* peer, Link& link, LocalClient& lc,
-			const std::vector<bool>* pids, uint64_t since, bool all_bins,
-			uint64_t& n_digests, bool& need_recovery);
+			const std::vector<bool>* pids, uint64_t since, uint64_t delta_floor,
+			bool all_bins, uint64_t& n_digests, bool& need_recovery);
 	bool recover_gain(PeerState* peer, Link& link, LocalClient& lc,
 			bool& need_recovery);
 	bool heartbeat(PeerState* peer, Link& link, uint64_t& remote_epoch);
@@ -274,6 +302,11 @@ private:
 
 	uint64_t batch_id_ = 0;
 	std::mutex batch_id_lock_;
+
+	std::mutex conns_lock_;
+	std::condition_variable conns_cv_;
+	std::set<InConn*> conns_;
+	size_t n_conn_threads_ = 0;
 };
 
 std::string b36(uint64_t v);

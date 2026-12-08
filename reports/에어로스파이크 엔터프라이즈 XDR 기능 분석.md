@@ -349,10 +349,11 @@ EE에서 generation은 **DC마다 독립**이다. XDR write와 로컬 write가 �
 
 ---
 
-## Part D. 구현 결과: 계획 대비 변경 (2026-12-07)
+## Part D. 구현 결과: 계획 대비 변경 (2026-12-08, 8.1.2.5-3 기준)
 
 구현은 CE 8.1.2.5(`36bd2daa`)를 기준으로 끝났다. 검증 결과는 다음과 같다.
-- 단일 노드 테스트 33개, 클러스터(DC당 3노드, RF 2) 테스트 37개를 통과했다.
+- 단일 노드 베드 테스트 51개, 클러스터 베드(DC당 3노드, RF 2) 테스트 56개를 통과했다(전체 67개).
+- ASan/UBSan/LSan, TSan으로 빌드한 데몬으로 같은 스위트를 돌려 보고가 없었다.
 - 실제 75초 단절과 압축된 장시간 단절 시험에서 수렴했다.
 - ubuntu22.04/24.04, debian12, el9 패키지를 만들었다.
 
@@ -369,7 +370,7 @@ EE에서 generation은 **DC마다 독립**이다. XDR write와 로컬 write가 �
 | void_time 병합 | max-merge(TTL 단축 미전파를 문서화) | **레코드 LUT 기준 LWW**(동률만 max-merge). 장시간 단절 시험에서 TTL 단축이 전파되지 않아 TTL 불일치가 생겨 바꿨다. |
 | replace | 변환 허용 | 그대로("전체 tombstone + 새 bin") |
 | 장기 단절 시 tombstone | 무기한 보존 + 알람 | 그대로(`tombstones` 지표, `CeXdrSafePointStuck` 알림) |
-| v1 스토리지 | memory 먼저 | memory로 검증했다. SSD tomb raider(cenotaph)는 미구현이다. |
+| v1 스토리지 | memory 먼저 | memory와 영속 구성(`device`, memory + file) 모두 지원한다(8.1.2.5-3). cold start에서 XDR 상태(XDR 쓰기 여부, cemetery)를 파일에서 되살린다. cenotaph 방식 tomb raider(디스크 스캔)는 구현하지 않았다. cemetery는 safe point 뒤 인덱스에서 지우고, 그 뒤의 cold start 부활은 한계로 남는다(README 6장). |
 | 토폴로지 | 2-DC, 프로토콜은 N-DC 가정 | 그대로(peer 여러 개는 미검증) |
 | eviction | 설정 시 기동 거부 | 그대로 |
 | ring pull API | type-5 훅 | 그대로. 명령은 PULL, READ_META, SCAN, SET_SAFE_LUT, STATUS, CLUSTER 6종 |
@@ -385,15 +386,17 @@ EE에서 generation은 **DC마다 독립**이다. XDR write와 로컬 write가 �
 | 수신 적용 | 데몬이 클러스터를 tend해서 master로 직송 | 계획대로 master 직송(router: `peers-clear-std` + 노드별 `replicas:max=1`, 1초). master를 모르면 로컬 노드가 proxy | v1은 로컬 노드 경유였다. 6대면 약 5/6이 proxy 홉을 더 거쳐서 바꿨다(DESIGN 8.7). |
 | 원격 데이터 유실 감지 | — | 클러스터 epoch(`_ce_xdr`의 create-only 무작위 값) | 노드 epoch을 쓰면 원격 노드 하나가 재시작할 때마다 전량 재전송이 일어났다. |
 | 떠난 노드 | — | `departed-safe-grace-ms`(60초) 동안 safe point에, `departed-retain-ms`(1시간) 동안 복구 floor에 반영 | 노드 제거와 node-id 변경에서 safe point가 영원히 멈추지 않게 하면서, 그 노드가 못 보낸 변경은 덮는다. |
+| 클러스터 내부 충돌 해소 | — (순정 기본값 `generation`) | XDR ns는 `last-update-time` 고정 | 영속 노드가 옛 사본을 들고 복귀하면 삭제 → 회수 → 재생성된 레코드를 generation으로 덮어썼다(클러스터 시험에서 발견). |
+| 큰 레코드 | — | READ_META 응답 예산과 in-flight 바이트 상한 | 레코드 수로만 끊으면 큰 레코드에서 전송이 멈췄다. |
 | XDR 적용 LUT | `max(now, lut+1, max incoming lut)` | `max(old_lut, max bin stamp, 원본 rec-lut)`(도착 시각을 쓰지 않음) | 클러스터 시험에서 TTL LWW 비교가 전송 지연에 좌우되는 문제를 발견했다. |
 | WAN 계층 | mTLS 1.3, zstd, 다중 스트림, credit 흐름 제어 | TLS 1.3 — DC 쌍별 사전 공유 키(PSK + ECDHE) 기본, 인증서 방식 선택(인증한 키·인증서를 HELLO의 DC와 결합), 관리 포트 분리, IP 제한은 서버 방화벽, 연결별 zstd 스트림, `peer-streams` 다중 스트림 + 전역 FIFO ack, 프로토콜 v3(varint), **delta**(LST + ack 캐시, 없는 레코드는 need-full로 전체 재전송) | 바다 건너 IDC 간 운용 요구로 추가했다(DESIGN 8장). 흐름 제어는 `max-inflight-batches` 창으로 대신한다. |
-| 운영 API | rewind, DC add/remove, `dc-state`(HTTP/gRPC) | `--stats`, `--pause`(관리 포트), Prometheus `/metrics`, 알림 규칙 14개, Grafana | rewind와 동적 DC 변경은 미구현이다. |
+| 운영 API | rewind, DC add/remove, `dc-state`(HTTP/gRPC) | `--stats`, `--pause`(관리 포트), Prometheus `/metrics`, 알림 규칙 15개, Grafana | rewind와 동적 DC 변경은 미구현이다. |
 | 메트릭 이름 | EE와 같은 이름 | `aerospike_ce_xdr_*`(라벨 dc/namespace/node/peer) | EE 지표와 의미가 다르다(클러스터 LST, handoff 등). 섞이지 않게 접두사를 분리했다. |
 | 배포 | — | deb/rpm 패키지(`aerospike-ce-xdr-server`가 stock을 대체), GitHub Release 자동화. 버전은 CE 버전 하나 | 사용자 요구 |
 
 ### D3. 아직 하지 않은 것 (Part C 대비)
 
-- SSD tomb raider(cenotaph)와 SSD cold start 부활 시험
+- cenotaph 방식 tomb raider(회수된 cemetery는 cold start에서 옛 사본을 가리지 못한다. README 6장)
 - rewind와 동적 DC 추가·제거
 - set/bin/expression 필터
 - truncate 전달

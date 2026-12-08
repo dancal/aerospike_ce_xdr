@@ -76,3 +76,21 @@ def test_ttl_last_writer_wins_after_outage(c1, c2, set_name, paused):
     converge(c1, c2, k, {"a": 1, "b": 2})
     wait_until(lambda: c1.get(k)[1]["ttl"] <= 600 and c2.get(k)[1]["ttl"] <= 600,
                msg="both DCs ttl ~600")
+
+
+def test_read_touch_propagates(c1, c2, set_name):
+    # A read that extends the TTL (read-touch-ttl-percent) is a write the
+    # other DC has to see - of a record written here, and of one XDR applied.
+    for origin, name in ((c1, "local"), (c2, "remote")):
+        k = (NS, set_name, name)
+        origin.put(k, {"a": 1}, meta={"ttl": 8})
+        wait_until(lambda: get_bins(c1, k) and get_bins(c2, k))
+    time.sleep(3)  # within 80% of the TTL from its end
+    for name in ("local", "remote"):
+        k = (NS, set_name, name)
+        assert c2.exists(k)[1]["ttl"] <= 6
+        c1.get(k, policy={"read_touch_ttl_percent": 80})  # the node touches it right after
+        wait_until(lambda: c1.exists(k)[1]["ttl"] >= 7, timeout=5,
+                   msg=f"read-touch of the {name} record on dc1")
+        wait_until(lambda: c2.exists(k)[1]["ttl"] >= 7, timeout=10,
+                   msg=f"read-touch of the {name} record on dc2")

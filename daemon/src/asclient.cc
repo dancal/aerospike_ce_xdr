@@ -82,6 +82,8 @@ bool
 LocalClient::roundtrip(uint8_t type, const std::string& body, uint8_t& rtype,
 		std::string& rbody)
 {
+	too_large_ = false;
+
 	for (int attempt = 0; attempt < 2; attempt++) {
 		if (! ensure_connected()) {
 			return false;
@@ -112,6 +114,7 @@ LocalClient::roundtrip(uint8_t type, const std::string& body, uint8_t& rtype,
 		}
 
 		if (version != 2 || sz > (256u << 20)) {
+			too_large_ = version == 2;
 			close_fd(fd_);
 			return false;
 		}
@@ -234,7 +237,8 @@ LocalClient::pull(uint64_t from_seq, uint32_t max, PullResult& out)
 }
 
 bool
-LocalClient::read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>& out)
+LocalClient::read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>& out,
+		std::vector<Digest>& deferred)
 {
 	Writer a;
 
@@ -243,6 +247,11 @@ LocalClient::read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>&
 	for (const auto& d : digests) {
 		a.bytes(d.data(), d.size());
 	}
+
+	a.u8(XDR_REQ_F_BUDGET);
+
+	out.clear();
+	deferred.clear();
 
 	std::string resp;
 
@@ -256,7 +265,10 @@ LocalClient::read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>&
 
 	uint32_t n = r.u32le();
 
-	out.clear();
+	if (! r.ok() || n != digests.size()) {
+		return false;
+	}
+
 	out.reserve(n);
 
 	for (uint32_t i = 0; i < n && r.ok(); i++) {
@@ -264,6 +276,11 @@ LocalClient::read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>&
 
 		m.digest = r.digest();
 		m.found = r.u8();
+
+		if (m.found == 3) {
+			deferred.push_back(m.digest); // response full - not read
+			continue;
+		}
 
 		if (m.found == 1) {
 			m.rec_lut = r.u64le();
@@ -304,11 +321,13 @@ LocalClient::scan(uint32_t pid_begin, uint32_t pid_end, uint64_t since_lut,
 	a.u32le(pid_end);
 	a.u64le(since_lut);
 	a.u8(masters_only ? 1 : 0);
+	a.u8(resume != nullptr ? 1 : 0);
 
 	if (resume != nullptr) {
-		a.u8(1);
 		a.bytes(resume->data(), resume->size());
 	}
+
+	a.u8(XDR_REQ_F_BUDGET);
 
 	std::string resp;
 

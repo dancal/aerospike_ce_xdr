@@ -43,7 +43,8 @@ public:
 		return v == self_.load(std::memory_order_relaxed) ? -1 : v;
 	}
 
-	// Endpoint of a node index (indexes are stable for the process lifetime).
+	// Endpoint of a node index - false once that node left the cluster (its
+	// index is then given to the next new node).
 	bool endpoint(int ix, Endpoint& ep) const;
 
 	uint32_t n_nodes() const { return n_nodes_.load(); }
@@ -54,6 +55,7 @@ private:
 	void main_loop();
 	bool refresh();
 	int index_of(uint64_t node, const std::string& host, int port);
+	void retire(const std::vector<Endpoint>& current);
 
 	const Config* cfg_ = nullptr;
 	std::thread thread_;
@@ -62,7 +64,7 @@ private:
 	std::array<std::atomic<int>, N_PARTITIONS> owner_{};
 	std::atomic<int> self_{ -2 };
 	mutable std::mutex lock_;
-	std::vector<Endpoint> nodes_; // append-only (endpoint may be updated)
+	std::vector<Endpoint> nodes_; // slot of a departed node: node 0, reused
 	std::atomic<uint32_t> n_nodes_{ 0 };
 	std::atomic<uint32_t> n_mapped_{ 0 };
 	std::atomic<uint64_t> n_refreshes_{ 0 };

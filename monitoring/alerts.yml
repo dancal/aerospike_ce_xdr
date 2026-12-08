@@ -78,6 +78,12 @@ groups:
         annotations:
           summary: "DC {{ $labels.peer }} rejected {{ $value }} records from {{ $labels.dc }} (see the peer daemon log)"
 
+      - alert: CeXdrReadErrors
+        expr: increase(aerospike_ce_xdr_peer_read_errors_total[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }} could not read {{ $value }} records to ship to {{ $labels.peer }} (storage error - digests are in the daemon log)"
+
       - alert: CeXdrShipErrors
         expr: rate(aerospike_ce_xdr_peer_errors_total[5m]) > 0.05
         for: 10m

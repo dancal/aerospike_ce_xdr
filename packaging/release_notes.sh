@@ -11,7 +11,9 @@ cat <<EOF
 Bidirectional (active-active) XDR for Aerospike Community Edition $S
 (upstream commit \`${SERVER_COMMIT:0:9}\` + \`patches/ce-xdr.patch\`):
 bin-level last-writer-wins, replicated deletes (tombstones), multi-node
-clusters (one daemon per node) and Prometheus metrics (\`:9146/metrics\`).
+clusters (one daemon per node), a WAN link between the daemons (TLS 1.3 with
+a pre-shared key per DC pair, zstd, delta shipping) and Prometheus metrics
+(\`:9146/metrics\`).
 
 | Package | Contents |
 |---|---|
@@ -36,9 +38,22 @@ sudo dnf install ./aerospike-ce-xdr-server-$P-el9.x86_64.rpm \\
    different per DC) and \`conflict-resolve-writes true\` to the replicated namespace
    (example: \`/etc/aerospike/sample/aerospike_ce_xdr.conf\`), then \`systemctl restart aerospike\`.
 2. \`/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf\` - \`dc-name\`, \`namespace\`, \`peer <remote-dc> host:3100,...\`.
-3. \`systemctl enable --now aerospike-ce-xdr\`; open TCP 3100 between DCs; scrape :9146.
+3. Link key (once per DC pair, the same file on every node of both DCs):
+   \`aerospike-ce-xdr --gen-key > /etc/aerospike-ce-xdr/dc1-dc2.key\`
+   (\`chown root:aerospike-ce-xdr\`, \`chmod 640\`), then \`peer-key <remote-dc> /etc/aerospike-ce-xdr/dc1-dc2.key\`.
+   Without a key (or certificates) the link is plaintext.
+4. \`systemctl enable --now aerospike-ce-xdr\`; open TCP 3100 between DCs; scrape :9146.
 
 Upgrading an existing stock CE $S node: installing the server package swaps it in place
 (\`apt\` removes \`aerospike-server-community\`; on el9 remove it first with \`dnf remove\` or use \`dnf swap\`).
 Data files and \`aerospike.conf\` are kept.
 EOF
+
+# What changed in this version: its section of CHANGELOG.md, if there is one.
+changes=
+[[ -f CHANGELOG.md ]] &&
+  changes=$(awk -v v="## $RELEASE" '$0 == v { on = 1; next } on && /^## / { exit } on' CHANGELOG.md)
+if [[ -n ${changes//[[:space:]]/} ]]; then
+  printf '\n### Changes in %s\n%s\n' "$RELEASE" "$changes" |
+    sed -E 's/^### (Fixed|Added|Changed|Upgrading)$/#### \1/'
+fi

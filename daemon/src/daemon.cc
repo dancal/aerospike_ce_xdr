@@ -8,9 +8,11 @@
 #include <cstdio>
 #include <map>
 #include <random>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 
+#include <malloc.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -22,6 +24,14 @@ namespace cexdr {
 
 constexpr int MAX_APPLY_ATTEMPTS = 6;
 constexpr size_t ACKED_SLOTS = 1u << 18; // per peer, ~10 MB
+// Encoded batches awaiting their acks (on top of max-inflight-batches).
+constexpr size_t MAX_INFLIGHT_BYTES = 64u << 20;
+constexpr int MAX_READ_RETRIES = 3;
+constexpr size_t MAX_LST_MARKS = 1024;
+// What a peer answers with (hello-ack, acks) is small.
+constexpr uint32_t MAX_FRAME_REPLY = 4u << 20;
+// Admin connections allowed on top of max-connections.
+constexpr size_t ADMIN_CONNECTIONS = 32;
 
 std::string
 b36(uint64_t v)
@@ -161,53 +171,59 @@ Daemon::run()
 			cfg_.max_inflight_batches, cfg_.delta_ship ? "on" : "off",
 			cfg_.apply_direct ? "direct to masters" : "through the local node");
 
-	if (cfg_.apply_direct) {
-		router_.start(cfg_);
-	}
-
-	apply_pool_.start(cfg_, &router_, &rstats_);
-
-	std::thread receiver([this] { receiver_main(); });
-	std::thread admin;
-
-	if (! cfg_.admin_host.empty()) {
-		admin = std::thread([this] { admin_main(); });
-	}
-
-	std::thread publisher([this] { publisher_main(); });
-	std::thread metrics;
-
-	if (! cfg_.metrics_host.empty()) {
-		metrics = std::thread([this] { metrics_main(); });
-	}
-
+	std::thread receiver, admin, publisher, metrics;
 	std::vector<std::thread> shippers;
+	int rc = 0;
 
-	for (auto& p : peers_) {
-		PeerState* ps = p.get();
-		shippers.emplace_back([this, ps] { shipper_main(ps); });
+	try {
+		if (cfg_.apply_direct) {
+			router_.start(cfg_);
+		}
+
+		apply_pool_.start(cfg_, &router_, &rstats_);
+		receiver = std::thread([this] { receiver_main(); });
+
+		if (! cfg_.admin_host.empty()) {
+			admin = std::thread([this] { admin_main(); });
+		}
+
+		publisher = std::thread([this] { publisher_main(); });
+
+		if (! cfg_.metrics_host.empty()) {
+			metrics = std::thread([this] { metrics_main(); });
+		}
+
+		for (auto& p : peers_) {
+			PeerState* ps = p.get();
+			shippers.emplace_back([this, ps] { shipper_main(ps); });
+		}
+	}
+	catch (const std::system_error& e) {
+		LOG_E("cannot start threads - %s", e.what());
+		g_stop = true;
+		rc = 1;
 	}
 
+	// Blocks here until asked to stop. Then, in this order: whatever makes
+	// new work (shippers, publisher, listeners), the inbound connections,
+	// and last what those use - the apply pool and the partition map.
 	for (auto& t : shippers) {
 		t.join();
 	}
 
-	publisher.join();
-	receiver.join();
-
-	if (metrics.joinable()) {
-		metrics.join();
+	for (std::thread* t : { &publisher, &receiver, &metrics, &admin }) {
+		if (t->joinable()) {
+			t->join();
+		}
 	}
 
-	if (admin.joinable()) {
-		admin.join();
-	}
-
+	stop_connections();
+	apply_pool_.stop();
 	router_.stop();
 
 	LOG_I("aerospike-ce-xdr stopped");
 
-	return 0;
+	return rc;
 }
 
 //==============================================================================
@@ -653,6 +669,9 @@ Daemon::open_stream(PeerState* peer, const PeerAddr& a, bool first,
 
 	c->set_timeout_ms(cfg_.peer_timeout_ms);
 	c->stats = &peer->bytes;
+	c->set_max_frame(MAX_FRAME_REPLY);
+	// Handshake and hello within the peer timeout in total.
+	c->set_deadline(mono_ms() + (uint64_t)cfg_.peer_timeout_ms);
 
 	if (tls_.enabled()) {
 		std::string err;
@@ -722,6 +741,7 @@ Daemon::open_stream(PeerState* peer, const PeerAddr& a, bool first,
 				c->zstd() ? " zstd" : "");
 	}
 
+	c->set_deadline(0);
 	out = std::move(c);
 
 	return true;
@@ -788,6 +808,7 @@ Daemon::handle_remote_epoch(PeerState* peer, uint64_t epoch, bool& need_recovery
 				peer->cfg.name.c_str(), known, epoch);
 		peer->lst = 0;
 		peer->resync_all = true;
+		peer->acked_gen++; // nothing acknowledged before holds any more
 		need_recovery = true;
 	}
 
@@ -802,25 +823,39 @@ Daemon::heartbeat(PeerState* peer, Link& link, uint64_t& remote_epoch)
 	w.u64le(peer->eff_lst());
 	w.u64le(peer->cluster_lst.load());
 
-	uint8_t type = 0;
-	std::string resp;
-
-	// Only with no batch in flight - the control stream's next frame is ours.
-	if (! link.ctl().send_frame(F_HEARTBEAT, w.b) || ! link.ctl().recv_frame(type, resp) ||
-			type != F_HB_ACK) {
-		return false;
+	// Only with no batch in flight - the next frame of every stream is ours.
+	// On every stream: the receiver drops one it hears nothing on.
+	for (auto& c : link.s) {
+		if (! c->send_frame(F_HEARTBEAT, w.b)) {
+			return false;
+		}
 	}
 
-	Reader r(resp);
+	for (size_t i = 0; i < link.s.size(); i++) {
+		uint8_t type = 0;
+		std::string resp;
 
-	remote_epoch = r.u64le();
+		if (! link.s[i]->recv_frame(type, resp) || type != F_HB_ACK) {
+			return false;
+		}
 
-	return r.ok();
+		if (i == 0) {
+			Reader r(resp);
+
+			remote_epoch = r.u64le();
+
+			if (! r.ok()) {
+				return false;
+			}
+		}
+	}
+
+	return true;
 }
 
 bool
 Daemon::send_batch(PeerState* peer, Link& link, const std::vector<RecMeta>& recs,
-		std::deque<Inflight>& inflight)
+		uint64_t gen, std::deque<Inflight>& inflight)
 {
 	uint64_t id;
 
@@ -834,7 +869,7 @@ Daemon::send_batch(PeerState* peer, Link& link, const std::vector<RecMeta>& recs
 
 	encode_batch(w, id, recs);
 
-	Inflight f{ id, 0, recs.size(), 0, acked_gen(peer), {} };
+	Inflight f{ id, 0, recs.size(), 0, w.b.size(), gen, {} };
 
 	f.upto.reserve(recs.size());
 
@@ -903,8 +938,9 @@ Daemon::wait_ack(PeerState* peer, Link& link, std::deque<Inflight>& inflight,
 
 	need_full.insert(need_full.end(), ack.need_full.begin(), ack.need_full.end());
 
-	// The peer now holds these states (but not those it asked for in full).
-	if (! b.upto.empty() && b.gen == acked_gen(peer)) {
+	// The peer now holds these states (but not those it asked for in full;
+	// and nothing is concluded from a batch it refused records of).
+	if (! b.upto.empty() && ack.skipped == 0 && b.gen == acked_gen(peer)) {
 		std::unordered_set<Digest, DigestHash> nf(ack.need_full.begin(),
 				ack.need_full.end());
 
@@ -970,145 +1006,239 @@ Daemon::delta_since(PeerState* peer) const
 bool
 Daemon::ship_digests(PeerState* peer, Link& link, LocalClient& lc,
 		const std::vector<Digest>& digests, bool all_bins, uint64_t since,
-		std::vector<Digest>* missing)
+		std::vector<Digest>* missing, bool full_round)
 {
+	const char* name = peer->cfg.name.c_str();
 	std::deque<Inflight> inflight;
+	size_t inflight_bytes = 0;
 	std::vector<Digest> need_full;
 	uint8_t local_src = local_src_.load();
 	bool delta_ok = cfg_.delta_ship && ! all_bins && since != 0;
+	// The generation the floors below are chosen under - an ack is only
+	// remembered (acked cache) if it still holds when the ack arrives.
 	uint64_t gen = acked_gen(peer);
+	// How often a record could not be read; how many a request may ask for
+	// (lowered for a node that answers with more than we take).
+	std::unordered_map<Digest, int, DigestHash> read_tries;
+	size_t max_take = cfg_.batch_records;
+
+	auto ack_one = [&]() {
+		inflight_bytes -= std::min(inflight_bytes, inflight.front().bytes);
+		return wait_ack(peer, link, inflight, need_full);
+	};
 
 	for (size_t i = 0; i < digests.size(); i += cfg_.batch_records) {
 		size_t end = std::min(digests.size(), i + cfg_.batch_records);
-		std::vector<Digest> chunk(digests.begin() + (long)i,
+		std::vector<Digest> todo(digests.begin() + (long)i,
 				digests.begin() + (long)end);
-		std::vector<RecMeta> metas;
 
-		if (! lc.read_meta(chunk, metas)) {
-			LOG_W("[%s] local read-meta failed", peer->cfg.name.c_str());
-			return false;
-		}
-
-		std::vector<RecMeta> out;
-
-		for (auto& m : metas) {
-			if (m.found != 1) {
-				// Gone (expired, truncated, raided - or the partition moved
-				// to another node) - nothing to ship from here.
-				if (missing != nullptr && m.found == 0) {
-					missing->push_back(m.digest);
-				}
-
-				continue;
-			}
-
-			size_t n_all = m.bins.size();
-			std::vector<BinMeta> keep;
-
-			m.upto = 0;
-
-			for (const auto& b : m.bins) {
-				m.upto = std::max(m.upto, b.lut);
-			}
-
-			if (delta_ok && ! m.cemetery()) {
-				uint64_t floor = since;
-
-				if (! peer->acked.empty()) {
-					const auto& sl = peer->acked[DigestHash()(m.digest) % ACKED_SLOTS];
-
-					if (sl.gen == gen && sl.d == m.digest && sl.upto >= floor) {
-						floor = sl.upto + 1; // the peer acked everything up to there
-					}
-				}
-
-				size_t top = 0;
-
-				for (size_t k = 0; k < m.bins.size(); k++) {
-					if (m.bins[k].lut > m.bins[top].lut) {
-						top = k;
-					}
-				}
-
-				for (size_t k = 0; k < m.bins.size(); k++) {
-					const BinMeta& b = m.bins[k];
-
-					if (b.src == local_src && b.lut >= floor) {
-						keep.push_back(b);
-					}
-				}
-
-				// Nothing stamped since (e.g. a touch): the newest bin still
-				// carries the record's void-time.
-				if (keep.empty() && ! m.bins.empty()) {
-					keep.push_back(m.bins[top]);
-				}
-
-				m.delta = keep.size() < n_all;
-			}
-			else {
-				// Full state - every bin with its own stamp, whatever its
-				// origin (bins the peer has lose there on equal stamps).
-				// ship-local-bins-only trades that for bandwidth.
-				for (auto& b : m.bins) {
-					if (all_bins || ! cfg_.ship_local_bins_only || b.src == local_src) {
-						keep.push_back(std::move(b));
-					}
-				}
-			}
-
-			if (keep.empty()) {
-				continue;
-			}
-
-			if (m.delta) {
-				peer->n_delta_records++;
-			}
-
-			m.bins = std::move(keep);
-			out.push_back(std::move(m));
-		}
-
-		if (out.empty()) {
-			continue;
-		}
-
-		while (inflight.size() >= cfg_.max_inflight_batches) {
-			if (! wait_ack(peer, link, inflight, need_full)) {
+		// One batch per answer of the local node. It answers with a few MiB
+		// at most (plus one record), so large records take several rounds -
+		// and neither side ever holds more than that per batch.
+		while (! todo.empty()) {
+			// A list can be long (a scan's worth) - a stop does not wait for
+			// it. Nothing is concluded from what was sent so far.
+			if (g_stop.load()) {
 				return false;
 			}
-		}
 
-		if (! send_batch(peer, link, out, inflight)) {
-			return false;
+			std::vector<RecMeta> metas;
+			std::vector<Digest> deferred;
+			size_t take = std::min(todo.size(), max_take);
+
+			while (true) {
+				std::vector<Digest> req(todo.begin(), todo.begin() + (long)take);
+
+				if (lc.read_meta(req, metas, deferred)) {
+					break;
+				}
+
+				// A node without response budgets (older server) and large
+				// records: ask for fewer at a time.
+				if (! lc.too_large() || take == 1) {
+					LOG_W("[%s] local read-meta failed", name);
+					return false;
+				}
+
+				take = (take + 1) / 2;
+				max_take = take;
+			}
+
+			deferred.insert(deferred.end(), todo.begin() + (long)take, todo.end());
+
+			std::vector<RecMeta> out;
+			std::vector<Digest> unreadable;
+
+			for (auto& m : metas) {
+				if (m.found == 2) {
+					unreadable.push_back(m.digest);
+					continue;
+				}
+
+				if (m.found != 1) {
+					// Gone (expired, truncated, raided - or the partition
+					// moved to another node) - nothing to ship from here.
+					if (missing != nullptr && m.found == 0) {
+						missing->push_back(m.digest);
+					}
+
+					continue;
+				}
+
+				size_t n_all = m.bins.size();
+				std::vector<BinMeta> keep;
+
+				m.upto = 0;
+
+				for (const auto& b : m.bins) {
+					m.upto = std::max(m.upto, b.lut);
+				}
+
+				if (delta_ok && ! m.cemetery()) {
+					uint64_t floor = since;
+
+					if (! peer->acked.empty()) {
+						const auto& sl = peer->acked[DigestHash()(m.digest) % ACKED_SLOTS];
+
+						if (sl.gen == gen && sl.d == m.digest && sl.upto >= floor) {
+							floor = sl.upto + 1; // the peer acked everything up to there
+						}
+					}
+
+					size_t top = 0;
+
+					for (size_t k = 0; k < m.bins.size(); k++) {
+						if (m.bins[k].lut > m.bins[top].lut) {
+							top = k;
+						}
+					}
+
+					for (size_t k = 0; k < m.bins.size(); k++) {
+						const BinMeta& b = m.bins[k];
+
+						if (b.src == local_src && b.lut >= floor) {
+							keep.push_back(b);
+						}
+					}
+
+					// Nothing stamped since (e.g. a touch): the newest bin still
+					// carries the record's void-time.
+					if (keep.empty() && ! m.bins.empty()) {
+						keep.push_back(m.bins[top]);
+					}
+
+					m.delta = keep.size() < n_all;
+				}
+				else {
+					// Full state - every bin with its own stamp, whatever its
+					// origin (bins the peer has lose there on equal stamps).
+					// ship-local-bins-only trades that for bandwidth.
+					for (auto& b : m.bins) {
+						if (all_bins || ! cfg_.ship_local_bins_only || b.src == local_src) {
+							keep.push_back(std::move(b));
+						}
+					}
+				}
+
+				if (keep.empty()) {
+					continue;
+				}
+
+				if (m.delta) {
+					peer->n_delta_records++;
+				}
+
+				m.bins = std::move(keep);
+				out.push_back(std::move(m));
+			}
+
+			if (! out.empty()) {
+				while (! inflight.empty() &&
+						(inflight.size() >= cfg_.max_inflight_batches ||
+								inflight_bytes >= MAX_INFLIGHT_BYTES)) {
+					if (! ack_one()) {
+						return false;
+					}
+				}
+
+				if (! send_batch(peer, link, out, gen, inflight)) {
+					return false;
+				}
+
+				inflight_bytes += inflight.back().bytes;
+			}
+
+			if (! unreadable.empty()) {
+				// The node could not load these (storage error). Each again a
+				// few times - then on without it, loudly: one unreadable
+				// record must not stop replication for good.
+				bool again = false;
+
+				for (const auto& d : unreadable) {
+					if (++read_tries[d] <= MAX_READ_RETRIES) {
+						deferred.push_back(d);
+						again = true;
+					}
+					else {
+						LOG_E("[%s] local record %s cannot be read - NOT shipped",
+								name, hex(d.data(), d.size()).c_str());
+						peer->n_read_errors++;
+					}
+				}
+
+				if (again) {
+					sleep_ms(100);
+				}
+			}
+			else if (deferred.size() >= todo.size()) {
+				LOG_W("[%s] local read-meta made no progress", name);
+				return false;
+			}
+
+			todo = std::move(deferred);
 		}
 	}
 
 	while (! inflight.empty()) {
-		if (! wait_ack(peer, link, inflight, need_full)) {
+		if (! ack_one()) {
 			return false;
 		}
 	}
 
 	if (! need_full.empty()) {
+		// Full records are never refused - one more round, no further.
+		if (full_round) {
+			LOG_W("[%s] peer asks for %zu records in full that were sent in full",
+					name, need_full.size());
+			return false;
+		}
+
 		peer->n_need_full += need_full.size();
 		LOG_D("[%s] %zu delta records absent at peer - shipping them in full",
-				peer->cfg.name.c_str(), need_full.size());
+				name, need_full.size());
 
-		// Full records are never refused - no further round.
-		return ship_digests(peer, link, lc, need_full, all_bins, 0, nullptr);
+		// A record gone meanwhile (its partition moved) still counts as
+		// missing for the caller.
+		return ship_digests(peer, link, lc, need_full, all_bins, 0, missing, true);
 	}
 
 	return true;
 }
 
 // Scans the partitions this node masters (all, or the given subset) for
-// records changed after 'since' and ships them.
+// records changed after 'since' and ships them - delta records with the bins
+// stamped at or after 'delta_floor' (0 - in full).
 bool
 Daemon::scan_ship(PeerState* peer, Link& link, LocalClient& lc,
-		const std::vector<bool>* pids, uint64_t since, bool all_bins,
-		uint64_t& n_digests, bool& need_recovery)
+		const std::vector<bool>* pids, uint64_t since, uint64_t delta_floor,
+		bool all_bins, uint64_t& n_digests, bool& need_recovery)
 {
+	struct Page {
+		uint32_t pid;
+		bool resume;
+		Digest after;
+	};
+
 	uint64_t last_hb = mono_ms();
 	uint32_t pid = 0;
 
@@ -1137,11 +1267,15 @@ Daemon::scan_ship(PeerState* peer, Link& link, LocalClient& lc,
 		}
 
 		std::vector<Digest> digests;
-		std::vector<std::pair<uint32_t, Digest>> partial;
+		// Partitions with more matches than one response holds: paged through
+		// after the last digest returned - or, if the response was full
+		// before their turn, from their start.
+		std::vector<Page> pages;
 
 		for (auto& p : parts) {
-			if (! p.complete && ! p.digests.empty()) {
-				partial.emplace_back(p.pid, p.digests.back());
+			if (! p.complete) {
+				pages.push_back({ p.pid, ! p.digests.empty(),
+						p.digests.empty() ? Digest{} : p.digests.back() });
 			}
 
 			digests.insert(digests.end(), p.digests.begin(), p.digests.end());
@@ -1149,36 +1283,42 @@ Daemon::scan_ship(PeerState* peer, Link& link, LocalClient& lc,
 
 		n_digests += digests.size();
 
-		if (! ship_digests(peer, link, lc, digests, all_bins, since, nullptr)) {
+		if (! ship_digests(peer, link, lc, digests, all_bins, delta_floor, nullptr)) {
 			return false;
 		}
 
-		// Partitions with more matches than one response holds - page
-		// through them after the last digest returned.
-		for (auto& pr : partial) {
-			Digest after = pr.second;
+		for (auto& pg : pages) {
 			bool done = false;
 
 			while (! done && ! g_stop.load()) {
 				std::vector<ScanPart> more;
 
-				if (! lc.scan(pr.first, pr.first + 1, since, true, more, &after) ||
-						more.size() != 1) {
+				if (! lc.scan(pg.pid, pg.pid + 1, since, true, more,
+						pg.resume ? &pg.after : nullptr) || more.size() != 1) {
 					LOG_W("[%s] recovery scan failed at pid %u (resume)",
-							peer->cfg.name.c_str(), pr.first);
+							peer->cfg.name.c_str(), pg.pid);
 					return false;
 				}
 
 				ScanPart& mp = more[0];
 
-				done = mp.complete || mp.digests.empty();
+				// A partition asked for alone is at least begun - or the scan
+				// is not getting anywhere, and nothing may be taken as done.
+				if (! mp.complete && mp.digests.empty()) {
+					LOG_W("[%s] recovery scan made no progress at pid %u",
+							peer->cfg.name.c_str(), pg.pid);
+					return false;
+				}
+
+				done = mp.complete;
 
 				if (! mp.digests.empty()) {
-					after = mp.digests.back();
+					pg.after = mp.digests.back();
+					pg.resume = true;
 					n_digests += mp.digests.size();
 
-					if (! ship_digests(peer, link, lc, mp.digests, all_bins, since,
-							nullptr)) {
+					if (! ship_digests(peer, link, lc, mp.digests, all_bins,
+							delta_floor, nullptr)) {
 						return false;
 					}
 				}
@@ -1233,7 +1373,12 @@ Daemon::recover(PeerState* peer, Link& link, LocalClient& lc, uint64_t& seq,
 
 	bool restart = false;
 
-	if (! scan_ship(peer, link, lc, nullptr, since, all_bins, n_digests, restart)) {
+	// Bins older than this node's LST may still be owed to the peer - by a
+	// node whose partitions this one took over (shipped from the cluster's
+	// floor, see recover_gain): what goes as a delta here must not claim
+	// more than the cluster as a whole has shipped.
+	if (! scan_ship(peer, link, lc, nullptr, since,
+			std::min(since, delta_since(peer)), all_bins, n_digests, restart)) {
 		peer->recovering = false;
 		return false;
 	}
@@ -1297,9 +1442,13 @@ Daemon::recover_gain(PeerState* peer, Link& link, LocalClient& lc,
 			peer->cfg.name.c_str(), gw.n, gw.since);
 
 	peer->recovering = true;
+	// What the peer acknowledged for these partitions' records says nothing
+	// about the bins their previous master stamped.
+	peer->acked_gen++;
 
 	bool ok = scan_ship(peer, link, lc, &gw.pids, gw.since,
-			peer->resync_all.load(), n_digests, restart);
+			std::min(gw.since, delta_since(peer)), peer->resync_all.load(),
+			n_digests, restart);
 
 	peer->recovering = false;
 
@@ -1308,6 +1457,8 @@ Daemon::recover_gain(PeerState* peer, Link& link, LocalClient& lc,
 
 	if (! ok || restart) {
 		// Put it back (merged with anything gained meanwhile).
+		bool was_empty = cur.n == 0;
+
 		if (cur.pids.empty()) {
 			cur.pids.assign(N_PARTITIONS, false);
 		}
@@ -1319,7 +1470,7 @@ Daemon::recover_gain(PeerState* peer, Link& link, LocalClient& lc,
 			}
 		}
 
-		cur.since = cur.n == gw.n ? gw.since : std::min(cur.since, gw.since);
+		cur.since = was_empty ? gw.since : std::min(cur.since, gw.since);
 		peer->gain_pending = cur.n;
 
 		if (restart) {
@@ -1360,11 +1511,15 @@ Daemon::shipper_main(PeerState* peer)
 	uint64_t last_hb = 0;
 	uint64_t last_lost_warn = 0;
 	uint64_t last_switch_log = 0;
+	// (ring next-seq, node time) samples: every change below that seq was
+	// made by that time, every later one is stamped after it. So once the
+	// ring is shipped up to a mark, the LST may move up to the mark's time.
+	std::deque<std::pair<uint64_t, uint64_t>> marks;
 	// Spread a cluster's daemons over the remote daemons.
 	size_t addr_ix = (size_t)(node_id_.load() % peer->cfg.addrs.size());
 
 	auto drop = [&](const char* why) {
-		if (link.up()) {
+		if (link.up() && ! g_stop.load()) {
 			LOG_W("[%s] dropping connection - %s", name, why);
 		}
 
@@ -1394,6 +1549,8 @@ Daemon::shipper_main(PeerState* peer)
 		}
 
 		if (need_recovery) {
+			marks.clear(); // recovery sets its own LST and ring position
+
 			if (! recover(peer, link, lc, seq, epoch, need_recovery)) {
 				peer->n_ship_errors++;
 				drop("recovery failed");
@@ -1427,6 +1584,16 @@ Daemon::shipper_main(PeerState* peer)
 					name, epoch, st.epoch);
 			need_recovery = true;
 			continue;
+		}
+
+		if (! marks.empty() && marks.back().first == st.next_seq) {
+			marks.back().second = st.now_ms; // nothing written since
+		}
+		else if (marks.size() < MAX_LST_MARKS) {
+			marks.emplace_back(st.next_seq, st.now_ms);
+		}
+		else {
+			marks.back() = { st.next_seq, st.now_ms }; // far behind - coarser
 		}
 
 		// Far behind (writes outpace shipping)? A scan ships each changed
@@ -1472,8 +1639,6 @@ Daemon::shipper_main(PeerState* peer)
 			continue;
 		}
 
-		uint64_t max_lut = 0;
-
 		if (! pr.entries.empty()) {
 			// The ring holds the changes this node made as master.
 			std::unordered_map<Digest, uint64_t, DigestHash> min_lut;
@@ -1482,8 +1647,6 @@ Daemon::shipper_main(PeerState* peer)
 			digests.reserve(pr.entries.size());
 
 			for (const auto& e : pr.entries) {
-				max_lut = std::max(max_lut, e.lut);
-
 				auto it = min_lut.find(e.digest);
 
 				if (it == min_lut.end()) {
@@ -1508,8 +1671,15 @@ Daemon::shipper_main(PeerState* peer)
 			// Records whose partition moved away before we shipped them: the
 			// new master ships them from the cluster floor - keep our
 			// published LST below them until it has taken that floor.
+			// Ownership as of now - the publisher's view may be a second old.
+			ClusterView cv;
+			bool fresh = ! missing.empty() && lc.cluster(cv) &&
+					cv.masters.size() == N_PARTITIONS;
+
 			for (const auto& d : missing) {
-				if (owned_[partition_id(d)].load()) {
+				uint32_t mpid = partition_id(d);
+
+				if (fresh ? cv.masters[mpid] : owned_[mpid].load()) {
 					continue; // expired / deleted here - nothing to do
 				}
 
@@ -1528,9 +1698,16 @@ Daemon::shipper_main(PeerState* peer)
 			peer->ring_seq = seq;
 		}
 
-		// Advance LST - everything stamped below it is applied at the peer.
-		uint64_t horizon = pr.end >= st.next_seq ? st.now_ms :
-				std::min(st.now_ms, max_lut);
+		// Advance LST - everything stamped below it is applied at the peer:
+		// up to the time of the newest mark the ring is shipped up to. (Not
+		// by the stamps shipped - a record written many times a millisecond
+		// is stamped ahead of the clock.)
+		uint64_t horizon = 0;
+
+		while (! marks.empty() && marks.front().first <= seq) {
+			horizon = marks.front().second;
+			marks.pop_front();
+		}
 
 		if (horizon > cfg_.lst_margin_ms) {
 			uint64_t cand = horizon - cfg_.lst_margin_ms;
@@ -1622,13 +1799,127 @@ Daemon::receiver_main()
 			continue;
 		}
 
+		if (! conn_slot(cfg_.max_connections)) {
+			static uint64_t last_limit_warn = 0;
+
+			rstats_.n_rejected_limit++;
+
+			if (mono_ms() - last_limit_warn > 10000) {
+				LOG_W("rejecting connection from %s - %u connections open (max-connections)",
+						host, cfg_.max_connections);
+				last_limit_warn = mono_ms();
+			}
+
+			close_fd(fd);
+			continue;
+		}
+
 		rstats_.n_connections++;
 
 		std::string from(host);
-		std::thread([this, fd, from] { connection_main(fd, from); }).detach();
+
+		try {
+			std::thread([this, fd, from] {
+				connection_main(fd, from);
+				conn_release();
+			}).detach();
+		}
+		catch (const std::system_error& e) {
+			LOG_E("cannot start a thread for the connection from %s - %s", host,
+					e.what());
+			conn_release();
+			close_fd(fd);
+		}
 	}
 
 	close_fd(lfd);
+}
+
+//------------------------------------------------------------------------------
+// Inbound connections - each runs in a detached thread. A thread holds a slot
+// (conn_slot .. conn_release) and registers its connection while it serves
+// it, so a stop can unblock every one of them and wait until they are gone.
+//
+
+bool
+Daemon::conn_slot(size_t limit)
+{
+	std::lock_guard<std::mutex> g(conns_lock_);
+
+	if (n_conn_threads_ >= limit) {
+		return false;
+	}
+
+	n_conn_threads_++;
+
+	return true;
+}
+
+// The thread's last touch of the daemon.
+void
+Daemon::conn_release()
+{
+	std::lock_guard<std::mutex> g(conns_lock_);
+
+	n_conn_threads_--;
+	conns_cv_.notify_all();
+}
+
+bool
+Daemon::conn_begin(InConn* ic)
+{
+	std::lock_guard<std::mutex> g(conns_lock_);
+
+	if (g_stop.load()) {
+		return false;
+	}
+
+	ic->last_rx = mono_ms();
+	conns_.insert(ic);
+
+	return true;
+}
+
+void
+Daemon::conn_end(InConn* ic)
+{
+	std::lock_guard<std::mutex> g(conns_lock_);
+
+	conns_.erase(ic);
+}
+
+void
+Daemon::stop_connections()
+{
+	std::unique_lock<std::mutex> g(conns_lock_);
+
+	while (n_conn_threads_ != 0) {
+		for (InConn* ic : conns_) {
+			ic->conn->shutdown(); // whatever it waits for on the link fails
+		}
+
+		conns_cv_.wait_for(g, std::chrono::milliseconds(100));
+	}
+}
+
+// Longest silence on an inbound peer connection (0 - none connected). Every
+// stream of a healthy link carries a heartbeat a second.
+uint64_t
+Daemon::inbound_max_idle_ms()
+{
+	std::lock_guard<std::mutex> g(conns_lock_);
+	uint64_t now = mono_ms();
+	uint64_t idle = 0;
+
+	for (const InConn* ic : conns_) {
+		uint64_t rx = ic->last_rx.load();
+
+		if (ic->peer.load() && now > rx) {
+			idle = std::max(idle, now - rx);
+		}
+	}
+
+	return idle;
 }
 
 //------------------------------------------------------------------------------
@@ -1660,6 +1951,24 @@ ApplyPool::start(const Config& cfg, const Router* router, ReceiverStats* stats)
 			worker(w);
 		});
 	}
+}
+
+void
+ApplyPool::stop()
+{
+	cv_.notify_all();
+
+	for (auto& t : threads_) {
+		if (t.joinable()) {
+			t.join();
+		}
+	}
+
+	threads_.clear();
+
+	std::lock_guard<std::mutex> g(lock_);
+
+	jobs_.clear(); // never finished - nobody waits for them any more
 }
 
 void
@@ -1719,6 +2028,16 @@ ApplyPool::worker(Worker& w)
 		size_t to = std::min(job->recs.size(), from + CHUNK);
 
 		for (size_t i = from; i < to; i++) {
+			// Nobody waits for the result (connection gone, or stopping):
+			// the sender ships it again - not applied, so what a dead link
+			// left behind does not keep the pool from live ones.
+			if (job->cancelled() || g_stop.load()) {
+				job->failed++;
+				job->abandoned++;
+				stats_->n_abandoned++;
+				continue;
+			}
+
 			apply_one(w, *job, job->recs[i]);
 		}
 
@@ -1749,7 +2068,11 @@ ApplyPool::apply_one(Worker& w, ApplyJob& job, const RecMeta& rec)
 			Router::Endpoint ep;
 			auto& d = w.direct[(size_t)ix];
 
-			if (mono_ms() < w.retry_at[(size_t)ix] || ! router_->endpoint(ix, ep)) {
+			if (! router_->endpoint(ix, ep)) {
+				d.reset(); // that node left the cluster
+				ix = -1;
+			}
+			else if (mono_ms() < w.retry_at[(size_t)ix]) {
 				ix = -1;
 			}
 			else {
@@ -1779,6 +2102,10 @@ ApplyPool::apply_one(Worker& w, ApplyJob& job, const RecMeta& rec)
 
 		if (rc == AS_OK || rc == AS_ERR_LOST_CONFLICT || is_permanent_error(rc) ||
 				(rc == AS_ERR_NOT_FOUND && rec.delta)) {
+			break;
+		}
+
+		if (g_stop.load() || job.cancelled()) {
 			break;
 		}
 
@@ -1820,11 +2147,20 @@ ApplyJob::finish()
 	cv.notify_all();
 }
 
-void
+bool
 ApplyJob::wait()
 {
 	std::unique_lock<std::mutex> g(m);
-	cv.wait(g, [this] { return finished; });
+
+	while (! finished) {
+		if (cancelled() || g_stop.load()) {
+			return false;
+		}
+
+		cv.wait_for(g, std::chrono::milliseconds(100));
+	}
+
+	return true;
 }
 
 //------------------------------------------------------------------------------
@@ -1845,7 +2181,8 @@ struct ReplyQueue {
 	std::mutex m;
 	std::condition_variable cv;
 	std::deque<Reply> q;
-	bool closed = false;
+	bool closed = false; // no more replies are queued
+	bool done = false;   // the acker is gone
 	size_t max = 64;
 };
 
@@ -1858,28 +2195,47 @@ Daemon::connection_main(int fd, std::string from)
 	tune_socket(fd, net_);
 
 	auto conn = std::make_shared<Conn>(fd);
+	InConn ic;
 
+	ic.conn = conn.get();
 	conn->set_timeout_ms(cfg_.peer_timeout_ms);
 	conn->stats = &rstats_.bytes;
+	// Until the other end has said who it is: small frames only, and all of
+	// it (TLS handshake, hello) within the peer timeout - a connection that
+	// says nothing, or trickles bytes, does not hold a thread for long.
+	conn->set_max_frame(MAX_FRAME_UNAUTH);
+	conn->set_deadline(mono_ms() + (uint64_t)cfg_.peer_timeout_ms);
+
+	if (! conn_begin(&ic)) {
+		return; // stopping
+	}
+
+	// Unregistered before anything of the connection is destroyed.
+	struct Registered {
+		Daemon* d;
+		InConn* ic;
+		~Registered() { d->conn_end(ic); }
+	} registered{ this, &ic };
 
 	if (tls_.enabled()) {
 		std::string err;
 
 		if (! conn->tls_accept(tls_.server(), err)) {
-			static uint64_t last_warn = 0;
+			static std::atomic<uint64_t> last_warn{ 0 };
+			uint64_t now = mono_ms();
 
 			rstats_.n_rejected_tls++;
 
-			if (mono_ms() - last_warn > 10000) {
+			if (now - last_warn.load() > 10000) {
+				last_warn = now;
 				LOG_W("rejecting connection from %s - TLS: %s", from.c_str(), err.c_str());
-				last_warn = mono_ms();
 			}
 
 			return;
 		}
 	}
 
-	// Idle links carry a heartbeat every heartbeat-ms.
+	// Idle links carry a heartbeat every heartbeat-ms, on every stream.
 	conn->set_timeout_ms(cfg_.peer_timeout_ms * 10);
 
 	LocalClient lc(cfg_.as_host, cfg_.as_port, cfg_.ns);
@@ -1888,6 +2244,9 @@ Daemon::connection_main(int fd, std::string from)
 	uint8_t version = PEER_PROTO_VERSION;
 	std::string peer_name = from;
 	auto rq = std::make_shared<ReplyQueue>();
+	// Set once nobody reads this connection's acks any more - its batches
+	// still queued are then not applied (the sender ships them again).
+	auto cancel = std::make_shared<std::atomic<bool>>(false);
 
 	// The cluster epoch - 0 while the local node is not up.
 	auto local_epoch = [&]() -> uint64_t {
@@ -1895,64 +2254,84 @@ Daemon::connection_main(int fd, std::string from)
 		return lc.status(st) ? cluster_epoch_.load() : 0;
 	};
 
-	std::thread acker([this, conn, rq, &version] {
-		while (true) {
-			Reply rep;
+	std::thread acker;
 
-			{
-				std::unique_lock<std::mutex> g(rq->m);
-				rq->cv.wait(g, [&] { return ! rq->q.empty() || rq->closed; });
+	try {
+		acker = std::thread([this, conn, rq, cancel, &version] {
+			bool failed = false;
 
-				if (rq->q.empty()) {
-					return;
-				}
-
-				rep = std::move(rq->q.front());
-				rq->q.pop_front();
-			}
-
-			rq->cv.notify_all();
-
-			if (rep.job) {
-				ApplyJob& j = *rep.job;
-
-				j.wait();
-
-				rstats_.n_batches++;
-				rstats_.n_applied += j.applied;
-				rstats_.n_lost += j.lost;
-				rstats_.n_skipped += j.skipped;
-				rstats_.n_failed += j.failed;
-				rstats_.n_need_full += j.need_full.size();
-
-				BatchAck a;
-				Writer w;
-
-				a.id = j.id;
-				a.applied = j.applied;
-				a.lost = j.lost;
-				a.skipped = j.skipped;
-				a.failed = j.failed;
-				a.need_full = std::move(j.need_full);
-				encode_ack(w, version, a);
-				rep.type = F_BATCH_ACK;
-				rep.payload = std::move(w.b);
-			}
-
-			if (! conn->send_frame(rep.type, rep.payload) ||
-					(rep.zstd_after && ! conn->enable_zstd_send(cfg_.compression_level))) {
-				conn->shutdown(); // unblocks the reader
+			while (true) {
+				Reply rep;
 
 				{
-					std::lock_guard<std::mutex> g(rq->m);
-					rq->closed = true;
+					std::unique_lock<std::mutex> g(rq->m);
+					rq->cv.wait(g, [&] { return ! rq->q.empty() || rq->closed; });
+
+					if (rq->q.empty()) {
+						break;
+					}
+
+					rep = std::move(rq->q.front());
+					rq->q.pop_front();
 				}
 
-				rq->cv.notify_all(); // remaining jobs still finish in the pool
-				return;
+				rq->cv.notify_all();
+
+				if (rep.job) {
+					ApplyJob& j = *rep.job;
+
+					if (! j.wait()) {
+						failed = true; // the reader is gone, or we are stopping
+						break;
+					}
+
+					rstats_.n_batches++;
+					rstats_.n_applied += j.applied;
+					rstats_.n_lost += j.lost;
+					rstats_.n_skipped += j.skipped;
+					rstats_.n_failed += j.failed - j.abandoned;
+					rstats_.n_need_full += j.need_full.size();
+
+					BatchAck a;
+					Writer w;
+
+					a.id = j.id;
+					a.applied = j.applied;
+					a.lost = j.lost;
+					a.skipped = j.skipped;
+					a.failed = j.failed;
+					a.need_full = std::move(j.need_full);
+					encode_ack(w, version, a);
+					rep.type = F_BATCH_ACK;
+					rep.payload = std::move(w.b);
+				}
+
+				if (! conn->send_frame(rep.type, rep.payload) ||
+						(rep.zstd_after &&
+								! conn->enable_zstd_send(cfg_.compression_level))) {
+					failed = true;
+					break;
+				}
 			}
-		}
-	});
+
+			if (failed) {
+				*cancel = true;
+				conn->shutdown(); // unblocks the reader
+			}
+
+			std::lock_guard<std::mutex> g(rq->m);
+
+			rq->closed = true;
+			rq->done = true;
+			rq->q.clear();
+			rq->cv.notify_all();
+		});
+	}
+	catch (const std::system_error& e) {
+		LOG_E("cannot start a thread for the connection from %s - %s", from.c_str(),
+				e.what());
+		return;
+	}
 
 	auto reply = [&](Reply rep) -> bool {
 		std::unique_lock<std::mutex> g(rq->m);
@@ -1975,6 +2354,8 @@ Daemon::connection_main(int fd, std::string from)
 		if (! conn->recv_frame(type, payload)) {
 			break;
 		}
+
+		ic.last_rx = mono_ms();
 
 		Reader r(payload);
 		Writer w;
@@ -2041,11 +2422,22 @@ Daemon::connection_main(int fd, std::string from)
 				break;
 			}
 
+			bool zstd = (feat & FEAT_ZSTD) != 0 && cfg_.compression;
+
+			// The sender compresses only after reading the ack.
+			if (zstd && ! conn->enable_zstd_recv()) {
+				ok = false;
+				break;
+			}
+
 			version = v;
 			peer_name = dc;
 			hello = true;
-
-			bool zstd = (feat & FEAT_ZSTD) != 0 && cfg_.compression;
+			ic.peer = true;
+			rstats_.n_active++;
+			// It is who it says - batches of any size, for as long as it likes.
+			conn->set_max_frame(MAX_FRAME);
+			conn->set_deadline(0);
 
 			LOG_D("inbound connection from dc %s node %lx (%s) src-id %u v%u%s%s%s",
 					dc.c_str(), remote_node, from.c_str(), src, v,
@@ -2057,14 +2449,6 @@ Daemon::connection_main(int fd, std::string from)
 			w.u64le(epoch);
 			w.u64le(node_id_.load());
 			w.u8(zstd ? FEAT_ZSTD : 0); // ignored by v2 senders
-
-			// The sender compresses only after reading the ack.
-			if (zstd && ! conn->enable_zstd_recv()) {
-				ok = false;
-				break;
-			}
-
-			rstats_.n_active++;
 
 			Reply rep;
 
@@ -2088,6 +2472,7 @@ Daemon::connection_main(int fd, std::string from)
 				break;
 			}
 
+			job->cancel = cancel;
 			apply_pool_.submit(job);
 			ok = reply({ job, 0, "", false });
 			break;
@@ -2126,6 +2511,9 @@ Daemon::connection_main(int fd, std::string from)
 				break;
 			}
 
+			// One request each peer timeout keeps such a connection.
+			conn->set_deadline(mono_ms() + (uint64_t)cfg_.peer_timeout_ms);
+
 			if (type == F_STATS) {
 				w.str32(stats_json());
 				ok = reply({ nullptr, F_STATS_REPLY, w.b, false });
@@ -2151,13 +2539,21 @@ Daemon::connection_main(int fd, std::string from)
 		}
 	}
 
+	*cancel = true;
+
 	{
-		std::lock_guard<std::mutex> g(rq->m);
+		std::unique_lock<std::mutex> g(rq->m);
+
 		rq->closed = true;
+		rq->cv.notify_all();
+		// Replies that are ready still go out - but not for long to a peer
+		// that does not read them.
+		rq->cv.wait_for(g, std::chrono::milliseconds(cfg_.peer_timeout_ms),
+				[&] { return rq->done; });
 	}
 
-	rq->cv.notify_all();
-	acker.join(); // flushes acks already queued (or gives up on a dead link)
+	conn->shutdown();
+	acker.join();
 
 	if (hello) {
 		rstats_.n_active--;
@@ -2174,8 +2570,21 @@ void
 Daemon::admin_conn(int fd)
 {
 	Conn c(fd);
+	InConn ic;
 
+	ic.conn = &c;
 	c.set_timeout_ms(30000);
+	c.set_max_frame(MAX_FRAME_UNAUTH);
+
+	if (! conn_begin(&ic)) {
+		return; // stopping
+	}
+
+	struct Registered {
+		Daemon* d;
+		InConn* ic;
+		~Registered() { d->conn_end(ic); }
+	} registered{ this, &ic };
 
 	while (! g_stop.load()) {
 		uint8_t type = 0;
@@ -2240,8 +2649,25 @@ Daemon::admin_main()
 
 		int fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
 
-		if (fd >= 0) {
-			std::thread([this, fd] { admin_conn(fd); }).detach();
+		if (fd < 0) {
+			continue;
+		}
+
+		if (! conn_slot(cfg_.max_connections + ADMIN_CONNECTIONS)) {
+			close_fd(fd);
+			continue;
+		}
+
+		try {
+			std::thread([this, fd] {
+				admin_conn(fd);
+				conn_release();
+			}).detach();
+		}
+		catch (const std::system_error& e) {
+			LOG_E("cannot start a thread for an admin connection - %s", e.what());
+			conn_release();
+			close_fd(fd);
 		}
 	}
 
@@ -2371,6 +2797,13 @@ Daemon::publisher_main()
 		if (now - last_cleanup > 60000) {
 			last_cleanup = now;
 
+#ifdef __GLIBC__
+			// Memory freed after a burst (large batches, a recovery) goes
+			// back to the system instead of staying in the allocator's
+			// arenas - the resident size follows what is actually in use.
+			malloc_trim(0);
+#endif
+
 			std::vector<uint64_t> nodes;
 
 			{
@@ -2488,6 +2921,7 @@ Daemon::stats_json()
 			"\"applied\":%lu,\"lost\":%lu,\"skipped\":%lu,\"failed\":%lu,"
 			"\"need_full\":%lu,\"direct\":%lu,\"local\":%lu,\"direct_fallback\":%lu,"
 			"\"rejected_addr\":%lu,\"rejected_tls\":%lu,\"rejected_hello\":%lu,"
+			"\"rejected_limit\":%lu,\"max_idle_ms\":%lu,\"abandoned\":%lu,"
 			"\"wire_bytes\":%lu,\"raw_bytes\":%lu},\"peers\":[",
 			rstats_.n_connections.load(), rstats_.n_active.load(),
 			rstats_.n_batches.load(), rstats_.n_applied.load(),
@@ -2495,6 +2929,8 @@ Daemon::stats_json()
 			rstats_.n_need_full.load(), rstats_.n_direct.load(), rstats_.n_local.load(),
 			rstats_.n_direct_fallback.load(), rstats_.n_rejected_addr.load(),
 			rstats_.n_rejected_tls.load(), rstats_.n_rejected_hello.load(),
+			rstats_.n_rejected_limit.load(), inbound_max_idle_ms(),
+			rstats_.n_abandoned.load(),
 			rstats_.bytes.wire_in.load(), rstats_.bytes.raw_in.load());
 	s += buf;
 
@@ -2514,6 +2950,7 @@ Daemon::stats_json()
 				"\"ring_gaps\":%lu,\"scan_catchups\":%lu,\"errors\":%lu,"
 				"\"skipped_remote\":%lu,\"connects\":%lu,\"streams\":%u,"
 				"\"tls\":%s,\"auth\":\"%s\",\"zstd\":%s,\"delta_records\":%lu,\"need_full\":%lu,"
+				"\"read_errors\":%lu,"
 				"\"wire_bytes_out\":%lu,\"raw_bytes_out\":%lu,"
 				"\"wire_bytes_in\":%lu,\"raw_bytes_in\":%lu,\"now_ms\":%lu}",
 				first ? "" : ",", p->cfg.name.c_str(),
@@ -2533,7 +2970,8 @@ Daemon::stats_json()
 				p->link_tls.load() ? "true" : "false",
 				! tls_.enabled() ? "none" : tls_.psk_for(p->cfg.name) != nullptr ? "psk" : "cert",
 				p->link_zstd.load() ? "true" : "false", p->n_delta_records.load(),
-				p->n_need_full.load(), p->bytes.wire_out.load(), p->bytes.raw_out.load(),
+				p->n_need_full.load(), p->n_read_errors.load(),
+				p->bytes.wire_out.load(), p->bytes.raw_out.load(),
 				p->bytes.wire_in.load(), p->bytes.raw_in.load(), now);
 		s += buf;
 		first = false;
@@ -2634,6 +3072,8 @@ Daemon::metrics_text()
 			(double)rstats_.n_skipped.load(), "result=\"rejected\"");
 	m.val("inbound_records_total", "counter", "",
 			(double)rstats_.n_failed.load(), "result=\"retry\"");
+	m.val("inbound_records_total", "counter", "",
+			(double)rstats_.n_abandoned.load(), "result=\"abandoned\"");
 	m.val("apply_queue_batches", "gauge", "Batches waiting in the apply pool",
 			(double)apply_pool_.queued());
 	m.val("inbound_need_full_total", "counter",
@@ -2657,6 +3097,11 @@ Daemon::metrics_text()
 			(double)rstats_.n_rejected_tls.load(), "reason=\"tls\"");
 	m.val("inbound_rejected_total", "counter", "",
 			(double)rstats_.n_rejected_hello.load(), "reason=\"hello\"");
+	m.val("inbound_rejected_total", "counter", "",
+			(double)rstats_.n_rejected_limit.load(), "reason=\"limit\"");
+	m.val("inbound_max_idle_seconds", "gauge",
+			"Longest silence on an inbound peer connection (heartbeats come every second)",
+			(double)inbound_max_idle_ms() / 1000.0);
 	m.val("inbound_bytes_total", "counter",
 			"Inbound peer link bytes (wire - as received, raw - decompressed)",
 			(double)rstats_.bytes.wire_in.load(), "kind=\"wire\"");
@@ -2714,6 +3159,9 @@ Daemon::metrics_text()
 		m.val("peer_rejected_total", "counter",
 				"Records the peer rejected permanently (see its log)",
 				(double)p->n_skipped_remote.load(), l);
+		m.val("peer_read_errors_total", "counter",
+				"Local records that could not be read, so were not shipped (see the log)",
+				(double)p->n_read_errors.load(), l);
 		m.val("peer_connects_total", "counter", "Successful connects to the peer",
 				(double)p->n_connects.load(), l);
 		m.val("peer_streams", "gauge", "Connected streams to the peer",

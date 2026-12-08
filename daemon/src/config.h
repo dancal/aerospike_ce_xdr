@@ -46,6 +46,7 @@ struct Config {
 	uint32_t max_inflight_batches = 64; // pipelined, unacknowledged batches (per peer)
 	uint64_t scan_catchup_min_backlog = 200000; // 0 - never switch to scan
 	int peer_timeout_ms = 10000;        // send/recv on an established link
+	uint32_t max_connections = 1024;    // inbound (peer + admin) at a time
 	int connect_timeout_ms = 3000;
 	uint64_t reconnect_max_backoff_ms = 1000;
 	Level log_level = Level::INFO;

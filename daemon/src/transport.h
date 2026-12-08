@@ -31,6 +31,9 @@ struct Config;
 
 constexpr uint8_t FRAME_COMPRESSED = 0x80;
 constexpr uint32_t MAX_FRAME = 512u << 20;
+// Until a connection has said who it is (HELLO) - and on the admin port -
+// only small frames are read.
+constexpr uint32_t MAX_FRAME_UNAUTH = 64u << 10;
 constexpr size_t COMPRESS_MIN = 128; // smaller payloads go as they are
 
 // Byte counters shared by the connections of one peer / direction.
@@ -120,6 +123,11 @@ public:
 	int fd() const { return fd_; }
 	bool open() const { return fd_ >= 0; }
 	void set_timeout_ms(int ms);
+	// Largest frame recv_frame() accepts (as sent, and decompressed).
+	void set_max_frame(uint32_t n) { max_frame_ = n; }
+	// The handshake and every read (with TLS every write too) must be done
+	// by then (mono ms; 0 - no deadline, only the idle timeout applies).
+	void set_deadline(uint64_t at_mono_ms) { deadline_ms_ = at_mono_ms; }
 	void shutdown(); // unblocks a reader in another thread
 	void close();
 
@@ -139,6 +147,8 @@ private:
 
 	int fd_ = -1;
 	int timeout_ms_ = 10000;
+	uint32_t max_frame_ = MAX_FRAME;
+	std::atomic<uint64_t> deadline_ms_{ 0 };
 	SSL* ssl_ = nullptr;
 	std::mutex ssl_lock_;
 	ZSTD_CCtx* cctx_ = nullptr;

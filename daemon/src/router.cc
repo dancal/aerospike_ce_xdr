@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <memory>
 
@@ -246,8 +247,8 @@ Router::endpoint(int ix, Endpoint& ep) const
 {
 	std::lock_guard<std::mutex> g(lock_);
 
-	if (ix < 0 || (size_t)ix >= nodes_.size()) {
-		return false;
+	if (ix < 0 || (size_t)ix >= nodes_.size() || nodes_[(size_t)ix].node == 0) {
+		return false; // unknown, or that node left the cluster
 	}
 
 	ep = nodes_[(size_t)ix];
@@ -258,6 +259,7 @@ int
 Router::index_of(uint64_t node, const std::string& host, int port)
 {
 	std::lock_guard<std::mutex> g(lock_);
+	int free_ix = -1;
 
 	for (size_t i = 0; i < nodes_.size(); i++) {
 		if (nodes_[i].node == node) {
@@ -265,6 +267,17 @@ Router::index_of(uint64_t node, const std::string& host, int port)
 			nodes_[i].port = port;
 			return (int)i;
 		}
+
+		if (nodes_[i].node == 0 && free_ix < 0) {
+			free_ix = (int)i;
+		}
+	}
+
+	// The slot of a node that left is used again - the table stays as small
+	// as the cluster, however often its nodes are replaced.
+	if (free_ix >= 0) {
+		nodes_[(size_t)free_ix] = { host, port, node };
+		return free_ix;
 	}
 
 	if (nodes_.size() >= 1024) {
@@ -272,9 +285,36 @@ Router::index_of(uint64_t node, const std::string& host, int port)
 	}
 
 	nodes_.push_back({ host, port, node });
-	n_nodes_ = (uint32_t)nodes_.size();
 
 	return (int)nodes_.size() - 1;
+}
+
+// Frees the slots of nodes that are no longer in the cluster (after the
+// partition map stopped pointing at them).
+void
+Router::retire(const std::vector<Endpoint>& current)
+{
+	std::lock_guard<std::mutex> g(lock_);
+	uint32_t n = 0;
+
+	for (auto& nd : nodes_) {
+		bool found = false;
+
+		for (const auto& ep : current) {
+			if (ep.node == nd.node) {
+				found = true;
+				break;
+			}
+		}
+
+		if (! found) {
+			nd = Endpoint(); // node 0 - free
+		}
+
+		n += nd.node != 0 ? 1 : 0;
+	}
+
+	n_nodes_ = n;
 }
 
 void
@@ -312,6 +352,7 @@ Router::refresh()
 	Endpoint self{ cfg_->as_host, cfg_->as_port, 0 };
 	std::vector<std::pair<std::string, std::string>> kv;
 	std::vector<Endpoint> peers;
+	bool peers_ok = false;
 
 	{
 		static thread_local LocalClient lc(cfg_->as_host, cfg_->as_port, cfg_->ns, 2000);
@@ -326,7 +367,7 @@ Router::refresh()
 			self.node = strtoull(p.second.c_str(), nullptr, 16);
 		}
 		else if (p.first == "peers-clear-std") {
-			parse_peers_clear_std(p.second, peers);
+			peers_ok = parse_peers_clear_std(p.second, peers);
 		}
 	}
 
@@ -383,6 +424,26 @@ Router::refresh()
 
 	n_mapped_ = mapped;
 	n_refreshes_++;
+
+	if (! peers_ok) {
+		return false; // the node list is incomplete - nobody is retired by it
+	}
+
+	// Nodes that left: their slots and our connections to them.
+	retire(all);
+
+	for (auto it = clients.begin(); it != clients.end(); ) {
+		bool found = false;
+
+		for (const auto& ep : all) {
+			if (ep.node == it->first) {
+				found = true;
+				break;
+			}
+		}
+
+		it = found ? std::next(it) : clients.erase(it);
+	}
 
 	return ok;
 }

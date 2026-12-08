@@ -98,12 +98,21 @@ def get_bins(client, key):
 
 
 def dump_set(client, set_name):
-    out = {}
-    q = client.query(NS, set_name)
-    for rec in q.results():
-        key, _, bins = rec
-        out[key[2] if key[2] is not None else bytes(key[3])] = bins
-    return out
+    # While a cluster rebalances (a node back with its data) a query can be
+    # refused - "partition unavailable": the client's partition map lags the
+    # cluster by a tend interval. Stock behaviour - asked again.
+    deadline = time.time() + 20
+    while True:
+        out = {}
+        try:
+            for rec in client.query(NS, set_name).results():
+                key, _, bins = rec
+                out[key[2] if key[2] is not None else bytes(key[3])] = bins
+            return out
+        except aerospike.exception.ClusterError:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.5)
 
 
 def connect(host, retries=60):

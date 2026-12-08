@@ -12,6 +12,10 @@
 #include <cstring>
 #include <string>
 
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+
 #include <openssl/rand.h>
 
 #include "config.h"
@@ -126,6 +130,16 @@ main(int argc, char** argv)
 	}
 
 	log_set_level(cfg.log_level);
+
+#ifdef __GLIBC__
+	// Fixed allocator thresholds (glibc's defaults). Left alone, glibc raises
+	// them to the size of the first large buffer freed (up to 32 / 64 MiB) -
+	// from then on every thread's arena keeps that much free memory to
+	// itself, so a burst of large records would stay in the resident size
+	// for good. Fixed, large buffers come from and go back to the system.
+	mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+	mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
 
 	struct sigaction sa;
 	memset(&sa, 0, sizeof(sa));

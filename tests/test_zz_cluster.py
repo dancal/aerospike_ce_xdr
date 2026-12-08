@@ -77,6 +77,38 @@ def count(client, set_name):
     return len(dump_set(client, set_name))
 
 
+def server_stat(client, name, context="statistics"):
+    """A statistic summed over the nodes the client sees - None while one of
+    them does not answer (a node on its way out or in)."""
+    total = 0
+    try:
+        for _, (err, resp) in client.info_all(context).items():
+            if err is not None or not resp:
+                return None
+            for kv in resp.strip().split(";"):
+                k, _, v = kv.partition("=")
+                if k == name:
+                    total += int(v)
+    except aerospike.exception.AerospikeError:
+        return None
+    return total
+
+
+def retrying(fn, timeout=30):
+    """A client operation across a node failure (timeouts until the client
+    has the new partition map)."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            return fn()
+        except aerospike.exception.RecordNotFound:
+            return None
+        except aerospike.exception.AerospikeError:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.3)
+
+
 def test_cluster_view():
     wait_ready()
     for dc in ("dc1", "dc2"):
@@ -157,6 +189,94 @@ def test_master_failure_hands_over_unshipped_changes(docker_client, c1, c2,
     wait_ready(180)
     assert count(c1, set_name) == n
     assert dump_set(c1, set_name) == dump_set(c2, set_name)
+
+
+@pytest.mark.slow
+def test_node_returns_after_deletes(docker_client, c1, c2, set_name):
+    # n1 (persistent) is away while records are deleted and comes back -
+    # with its live copies - before the cemeteries are collected (within
+    # departed-safe-grace-ms): the cemeteries win over them, on every copy,
+    # and nothing comes back once they are collected either.
+    wait_ready()
+    n = 300
+    keys = [(NS, set_name, i) for i in range(n)]
+    for k in keys:
+        c1.put(k, {"v": 1})
+    wait_until(lambda: count(c2, set_name) == n, timeout=60,
+               msg="records at dc2")
+    stop_node(docker_client, "dc1", 1)
+    try:
+        time.sleep(3)
+        for k in keys:
+            retrying(lambda: c1.remove(k))
+        wait_until(lambda: count(c2, set_name) == 0, timeout=60,
+                   msg="deletes at dc2")
+    finally:
+        start_node(docker_client, "dc1", 1)
+    wait_ready(180)
+    wait_until(lambda: server_stat(c1, "cluster_size") == CLUSTER_NODES ** 2
+               and server_stat(c1, "migrate_partitions_remaining") == 0,
+               timeout=120, interval=1, msg="dc1 migrations done")
+    assert count(c1, set_name) == 0
+    for k in keys:
+        for replica in (aerospike.POLICY_REPLICA_MASTER,
+                        aerospike.POLICY_REPLICA_ANY,
+                        aerospike.POLICY_REPLICA_ANY):
+            assert c1.exists(k, {"replica": replica})[1] is None
+    wait_until(lambda: server_stat(c1, "tombstones", f"namespace/{NS}") == 0
+               and server_stat(c2, "tombstones", f"namespace/{NS}") == 0,
+               timeout=180, interval=1, msg="cemeteries collected")
+    assert count(c1, set_name) == 0
+    assert count(c2, set_name) == 0
+
+
+@pytest.mark.slow
+def test_node_returns_with_older_copies(docker_client, c1, c2, set_name):
+    # DC1's nodes keep their data over a restart (memory + file). n1 is away
+    # while records are deleted, their cemeteries collected (it is gone for
+    # longer than departed-safe-grace-ms) and the records created again. Back,
+    # it holds older copies with the longer history (generation 5 against 1):
+    # the later version has to win the migrations - or DC1 is left with
+    # values DC2 replaced long ago.
+    wait_ready()
+    n = 300
+    keys = [(NS, set_name, i) for i in range(n)]
+    for g in range(5):
+        for k in keys:
+            c1.put(k, {"v": "old", "g": g})
+    wait_until(lambda: count(c2, set_name) == n, timeout=60,
+               msg="records at dc2")
+    stop_node(docker_client, "dc1", 1)
+    try:
+        time.sleep(3)
+        for k in keys:
+            retrying(lambda: c1.remove(k))
+        wait_until(lambda: count(c2, set_name) == 0, timeout=60,
+                   msg="deletes at dc2")
+        wait_until(lambda: server_stat(c1, "tombstones", f"namespace/{NS}") == 0
+                   and server_stat(c2, "tombstones", f"namespace/{NS}") == 0,
+                   timeout=180, interval=1,
+                   msg="cemeteries collected while n1 is away")
+        for k in keys:
+            retrying(lambda: c1.put(k, {"v": "new"}))
+        want = {bytes(aerospike.calc_digest(*k)): {"v": "new"} for k in keys}
+        wait_until(lambda: dump_set(c2, set_name) == want, timeout=60,
+                   msg="new records at dc2")
+    finally:
+        start_node(docker_client, "dc1", 1)
+    wait_ready(180)
+    wait_until(lambda: server_stat(c1, "cluster_size") == CLUSTER_NODES ** 2
+               and server_stat(c1, "migrate_partitions_remaining") == 0,
+               timeout=120, interval=1, msg="dc1 migrations done")
+    assert dump_set(c1, set_name) == want
+    assert dump_set(c2, set_name) == want
+    # Every copy, not only the masters' (a replica that kept its old copy
+    # would bring it back at the next failover).
+    for k in keys:
+        for replica in (aerospike.POLICY_REPLICA_MASTER,
+                        aerospike.POLICY_REPLICA_ANY,
+                        aerospike.POLICY_REPLICA_ANY):
+            assert c1.get(k, {"replica": replica})[2] == {"v": "new"}
 
 
 def test_remote_node_restart_is_not_a_full_resync(docker_client, c1, c2,

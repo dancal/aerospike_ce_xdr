@@ -1,5 +1,6 @@
 #include "transport.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -103,6 +104,12 @@ make_ctx(bool server, const Config& cfg, std::string& err)
 	SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE |
 			SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
+	// No session resumption: every connection authenticates in full (key
+	// or certificate). SSL_OP_NO_TICKET alone leaves TLS 1.3 stateful
+	// tickets on.
+	SSL_CTX_set_num_tickets(ctx, 0);
+	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+
 	// TLS 1.2 (only if allowed): forward-secret AEAD suites only.
 	if (min == TLS1_2_VERSION && SSL_CTX_set_cipher_list(ctx,
 			"ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL:!MD5:!SHA1") != 1) {
@@ -179,8 +186,10 @@ psk_use_session_cb(SSL* ssl, const EVP_MD* md, const unsigned char** id,
 	const PskKey* k = (const PskKey*)SSL_get_app_data(ssl);
 	SSL_SESSION* s = k != nullptr ? psk_session(ssl, k->key) : nullptr;
 
-	if (s == nullptr || (md != nullptr &&
-			SSL_CIPHER_get_handshake_digest(SSL_SESSION_get0_cipher(s)) != md)) {
+	// md is set on the second ClientHello after a HelloRetryRequest: the
+	// server then fixed the hash - ours is SHA-256. (Compare by type: the
+	// objects differ between the legacy and the provider-fetched digest.)
+	if (s == nullptr || (md != nullptr && EVP_MD_type(md) != NID_sha256)) {
 		SSL_SESSION_free(s);
 		*id = nullptr;
 		*idlen = 0;
@@ -346,7 +355,22 @@ Conn::wait_io(bool want_write)
 	struct pollfd pfd = { fd_, (short)(want_write ? POLLOUT : POLLIN), 0 };
 
 	while (true) {
-		int rv = poll(&pfd, 1, timeout_ms_);
+		int ms = timeout_ms_;
+		uint64_t deadline = deadline_ms_.load();
+
+		if (deadline != 0) {
+			uint64_t now = mono_ms();
+
+			if (now >= deadline) {
+				return false;
+			}
+
+			if (ms < 0 || deadline - now < (uint64_t)ms) {
+				ms = (int)(deadline - now);
+			}
+		}
+
+		int rv = poll(&pfd, 1, ms);
 
 		if (rv < 0 && errno == EINTR) {
 			continue;
@@ -578,11 +602,34 @@ Conn::write_all(const void* p, size_t n)
 bool
 Conn::read_all(void* p, size_t n)
 {
-	if (ssl_ == nullptr) {
-		return recv_all(fd_, p, n);
-	}
-
 	char* b = (char*)p;
+
+	if (ssl_ == nullptr) {
+		if (deadline_ms_.load() == 0) {
+			return recv_all(fd_, p, n);
+		}
+
+		// Bounded in total, not only per read - a peer that has not said
+		// who it is may not hold this thread by trickling bytes.
+		while (n != 0) {
+			if (! wait_io(false)) {
+				return false;
+			}
+
+			ssize_t rv = recv(fd_, b, n, MSG_DONTWAIT);
+
+			if (rv > 0) {
+				b += rv;
+				n -= (size_t)rv;
+			}
+			else if (rv == 0 || (errno != EINTR && errno != EAGAIN &&
+					errno != EWOULDBLOCK)) {
+				return false;
+			}
+		}
+
+		return true;
+	}
 
 	while (n != 0) {
 		int rv;
@@ -619,6 +666,11 @@ Conn::send_frame(uint8_t type, const std::string& payload)
 	const std::string* body = &payload;
 	std::string z;
 
+	if (payload.size() >= MAX_FRAME) {
+		LOG_E("frame of %zu bytes is too large to send", payload.size());
+		return false;
+	}
+
 	count(&ByteCounters::raw_out, payload.size() + 5);
 
 	if (cctx_ != nullptr && payload.size() >= COMPRESS_MIN) {
@@ -648,6 +700,11 @@ Conn::send_frame(uint8_t type, const std::string& payload)
 		type |= FRAME_COMPRESSED;
 	}
 
+	if (body->size() >= MAX_FRAME) {
+		LOG_E("frame of %zu bytes is too large to send", body->size());
+		return false;
+	}
+
 	Writer w;
 
 	w.u32le((uint32_t)body->size() + 1);
@@ -671,15 +728,27 @@ Conn::recv_frame(uint8_t& type, std::string& payload)
 	uint32_t len = (uint32_t)h[0] | ((uint32_t)h[1] << 8) |
 			((uint32_t)h[2] << 16) | ((uint32_t)h[3] << 24);
 
-	if (len == 0 || len > MAX_FRAME) {
+	if (len == 0 || len > max_frame_) {
 		return false;
 	}
 
 	type = h[4];
-	payload.resize(len - 1);
+	payload.clear();
 
-	if (len != 1 && ! read_all(&payload[0], len - 1)) {
-		return false;
+	// Memory follows the bytes that really arrive, not the announced length.
+	constexpr size_t CHUNK = 1u << 20;
+
+	for (size_t need = len - 1; need != 0; ) {
+		size_t n = std::min(need, CHUNK);
+		size_t at = payload.size();
+
+		payload.resize(at + n);
+
+		if (! read_all(&payload[at], n)) {
+			return false;
+		}
+
+		need -= n;
 	}
 
 	count(&ByteCounters::wire_in, len + 4);
@@ -693,7 +762,8 @@ Conn::recv_frame(uint8_t& type, std::string& payload)
 		type &= (uint8_t)~FRAME_COMPRESSED;
 
 		std::string out;
-		size_t cap = std::max<size_t>(payload.size() * 4, 64 * 1024);
+		size_t cap = std::min<size_t>(
+				std::max<size_t>(payload.size() * 4, 64 * 1024), max_frame_);
 
 		out.resize(cap);
 
@@ -713,12 +783,12 @@ Conn::recv_frame(uint8_t& type, std::string& payload)
 			}
 
 			if (ob.pos == ob.size) {
-				if (cap * 2 > MAX_FRAME) {
+				if (cap >= max_frame_) {
 					LOG_E("decompressed frame too large");
 					return false;
 				}
 
-				cap *= 2;
+				cap = std::min<size_t>(cap * 2, max_frame_);
 				out.resize(cap);
 				ob.dst = &out[0];
 				ob.size = cap;

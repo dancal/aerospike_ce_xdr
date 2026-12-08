@@ -1,8 +1,10 @@
 #include "config.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 #include <arpa/inet.h>
@@ -95,7 +97,7 @@ parse_cidr(const std::string& v, Config::Cidr& c)
 
 		uint64_t b = 0;
 
-		if (! to_u64(v.substr(slash + 1), b)) {
+		if (! to_u64(v.substr(slash + 1), b) || b > 128) {
 			return false;
 		}
 
@@ -329,11 +331,14 @@ load_config(const std::string& path, Config& cfg, std::string& err)
 		else if (key == "scan-pids-per-request" && num(n) && n > 0 && n <= 4096) {
 			cfg.scan_pids_per_req = (uint32_t)n;
 		}
-		else if (key == "peer-timeout-ms" && num(n) && n >= 1000) {
+		else if (key == "peer-timeout-ms" && num(n) && n >= 1000 && n <= 3600000) {
 			cfg.peer_timeout_ms = (int)n;
 		}
-		else if (key == "connect-timeout-ms" && num(n) && n >= 100) {
+		else if (key == "connect-timeout-ms" && num(n) && n >= 100 && n <= 600000) {
 			cfg.connect_timeout_ms = (int)n;
+		}
+		else if (key == "max-connections" && num(n) && n >= 8 && n <= 65536) {
+			cfg.max_connections = (uint32_t)n;
 		}
 		else if (key == "reconnect-max-backoff-ms" && num(n) && n >= 100) {
 			cfg.reconnect_max_backoff_ms = n;
@@ -462,6 +467,40 @@ load_config(const std::string& path, Config& cfg, std::string& err)
 		return false;
 	}
 
+	// Names go into logs, the stats JSON, metric labels and the names of the
+	// shared _ce_xdr records as they are.
+	auto name_ok = [](const std::string& s, size_t max) {
+		if (s.empty() || s.size() > max) {
+			return false;
+		}
+
+		for (char c : s) {
+			if (! ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+					(c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+				return false;
+			}
+		}
+
+		return true;
+	};
+
+	if (! name_ok(cfg.dc_name, 63)) {
+		err = "dc-name: up to 63 letters, digits, '_', '-' and '.'";
+		return false;
+	}
+
+	if (! name_ok(cfg.ns, 31)) {
+		err = "namespace: up to 31 letters, digits, '_', '-' and '.'";
+		return false;
+	}
+
+	for (const auto& p : cfg.peers) {
+		if (! name_ok(p.name, 63)) {
+			err = "peer " + p.name + ": a DC name is up to 63 letters, digits, '_', '-' and '.'";
+			return false;
+		}
+	}
+
 	if (cfg.peers.empty()) {
 		err = "at least one peer is required";
 		return false;
@@ -501,6 +540,20 @@ load_config(const std::string& path, Config& cfg, std::string& err)
 		if (! known) {
 			err = "peer-key for " + kv.first + ", which is not a peer";
 			return false;
+		}
+	}
+
+	// A key identifies one DC pair: shared by two peers, either could pass
+	// as the other.
+	for (auto a = cfg.peer_keys.begin(); a != cfg.peer_keys.end(); ++a) {
+		for (auto b = std::next(a); b != cfg.peer_keys.end(); ++b) {
+			for (const auto& k : a->second) {
+				if (std::find(b->second.begin(), b->second.end(), k) != b->second.end()) {
+					err = "peers " + a->first + " and " + b->first +
+							" have the same peer-key - every DC pair needs its own";
+					return false;
+				}
+			}
 		}
 	}
 

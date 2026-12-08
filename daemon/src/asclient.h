@@ -46,6 +46,8 @@ constexpr uint8_t PARTICLE_INTEGER = 1;
 constexpr uint32_t TTL_DONT_UPDATE = 0xFFFFFFFE;
 
 constexpr uint8_t XDR_WRITE_F_DELTA = 0x01; // field 251 flags
+// READ_META / SCAN request flag: the response may stop early (see below).
+constexpr uint8_t XDR_REQ_F_BUDGET = 0x01;
 
 constexpr int AS_OK = 0;
 constexpr int AS_ERR_NOT_FOUND = 2;
@@ -90,7 +92,7 @@ struct BinMeta {
 
 struct RecMeta {
 	Digest digest{};
-	uint8_t found = 0; // 0 - absent, 1 - present, 2 - error
+	uint8_t found = 0; // 0 - absent, 1 - present, 2 - read error
 	uint64_t rec_lut = 0;
 	uint32_t void_time = 0;
 	uint16_t gen = 0;
@@ -176,8 +178,14 @@ public:
 
 	bool status(Status& st);
 	bool pull(uint64_t from_seq, uint32_t max, PullResult& out);
-	bool read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>& out);
-	// resume (single partition only): continue after this digest.
+	// The node answers with at most a few MiB (plus one record): digests it
+	// did not get to are returned in 'deferred' - ask for them again. So
+	// records of any size ship, a few per request if they are large.
+	bool read_meta(const std::vector<Digest>& digests, std::vector<RecMeta>& out,
+			std::vector<Digest>& deferred);
+	// resume (single partition only): continue after this digest. A partition
+	// returned incomplete continues after its last digest - or, if it has
+	// none (response full before its turn), is simply asked for again.
 	bool scan(uint32_t pid_begin, uint32_t pid_end, uint64_t since_lut,
 			bool masters_only, std::vector<ScanPart>& out,
 			const Digest* resume = nullptr);
@@ -199,6 +207,10 @@ public:
 	bool info(const std::vector<std::string>& names,
 			std::vector<std::pair<std::string, std::string>>& out);
 
+	// The last request failed because the response was larger than we take
+	// (a node without response budgets, many large records): ask for less.
+	bool too_large() const { return too_large_; }
+
 	const std::string& ns() const { return ns_; }
 	const std::string& host() const { return host_; }
 	int port() const { return port_; }
@@ -214,6 +226,7 @@ private:
 	std::string ns_;
 	int timeout_ms_;
 	int fd_ = -1;
+	bool too_large_ = false;
 };
 
 // Builds an as_msg body (header + fields + raw ops). Multi-byte header and

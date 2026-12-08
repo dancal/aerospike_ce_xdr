@@ -1,6 +1,6 @@
 # aerospike-ce-xdr 설계서 (구현 기준)
 
-이 문서는 **지금 구현되어 있는 설계**를 설명한다. 대상 버전은 `VERSION` 8.1.2.5-2(CE 8.1.2.5, 패키지 리비전 2)다.
+이 문서는 **지금 구현되어 있는 설계**를 설명한다. 대상 버전은 `VERSION` 8.1.2.5-3(CE 8.1.2.5, 패키지 리비전 3)다.
 
 - 조사 결과와 원래 개발 계획은 [`reports/에어로스파이크 엔터프라이즈 XDR 기능 분석.md`](../reports/에어로스파이크%20엔터프라이즈%20XDR%20기능%20분석.md)에 있다. 계획과 구현이 다른 점은 그 보고서의 Part D와 이 문서 13장에 정리했다.
 - 빌드, 테스트, 운영, 성능은 [README](../README.md)에서 다룬다.
@@ -139,23 +139,25 @@ DC2 daemon ──BATCH_ACK──▶ DC1 daemon: 9. LST advances, checkpoint in _
 
 LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동시 연산에서는 한쪽 결과가 사라진다. 결과는 결정적이라 두 DC가 같은 값을 남긴다.
 
-## 5. 서버 패치 (`patches/ce-xdr.patch`, 15개 파일)
+## 5. 서버 패치 (`patches/ce-xdr.patch`, 18개 파일)
 
 | 파일 | 변경 |
 |---|---|
-| `as/include/base/xdr_ext.h`, `as/src/base/xdr_ext.c` (신규) | 변경 링, type-5 제어 명령(6장), tomb raider, floor/tombstone 헬퍼, stamp 인코딩 |
-| `as/src/transaction/rw_utils_ce.c` | bin 단위 resolve, stamp 적용, 삭제를 쓰기로 변환, HLC, void-time LWW, skew 상한, 실패 시 unwind. field 251(void-time + rec-lut + 플래그) 처리, 없는 레코드에 온 delta는 `NOT_FOUND`로 거부 |
+| `as/include/base/xdr_ext.h`, `as/src/base/xdr_ext.c` (신규) | 변경 링, type-5 제어 명령(6장)과 응답 예산, tomb raider, floor/tombstone 헬퍼, stamp 인코딩, cold start용 cemetery 복원 헬퍼 |
+| `as/src/transaction/rw_utils_ce.c` | bin 단위 resolve, stamp 적용, 삭제를 쓰기로 변환, HLC, void-time LWW, 실패 시 unwind. field 251(void-time + rec-lut + 플래그) 처리, 없는 레코드에 온 delta는 `NOT_FOUND`로 거부. XDR 쓰기의 stamp 검증(40비트 이내, 시계 + 7일 이내), 로컬 쓰기의 skew 상한(다른 DC가 찍은 stamp만 따진다) |
+| `as/src/storage/drv_common_ce.c`, `drv_ssd_ce.c`, `drv_mem_ce.c` | **cold start**: 파일에서 읽은 레코드의 `xdr_write`, cemetery 비트와 tombstone 통계를 인덱스에 되살린다. 같은 레코드의 더 새 버전을 만나 live ↔ cemetery가 바뀌는 경우도 맞춘다. cemetery는 set index에 넣지 않는다. cold start가 끝나면 `xdr_ext_cold_start_done()`을 부른다: `conflict-resolve-writes`가 꺼진 ns에 cemetery가 남아 있으면(예전에 켜져 있던 ns) 그때 모두 버린다 — 로드 중에는 옛 사본을 가리는 역할을 하고, 그 뒤에는 회수할 주체(safe-LUT)가 없기 때문이다. |
 | `as/src/base/bin_ce.c`, `record_ce.c`, `as/src/storage/flat_ce.c` | bin tombstone 상태, cemetery 통계와 set-index 처리, src-id와 cemetery 플래그 영속화 |
 | `as/src/base/record.c` | **replica 쓰기는 링에 넣지 않는다.** 레코드는 그 쓰기를 실행한 master의 데몬만 보낸다. |
-| `as/src/transaction/write.c`, `read_touch.c`, `as/src/base/udf_record.c` | replace 시 기존 bin 읽기, read-touch와 UDF에서 bin LUT 고정 |
+| `as/src/transaction/write.c`, `read_touch.c`, `as/src/base/udf_record.c` | replace 시 기존 bin 읽기, read-touch와 UDF에서 bin LUT 고정. read-touch는 XDR이 쓴 레코드에서도 로컬 변경으로 링에 들어간다(TTL 연장 전파). |
 | `as/src/transaction/delete_ce.c` | XDR ns에서 batch/내부 삭제를 거부한다(floor 없는 삭제 방지). |
-| `as/src/base/cfg.c`, `cfg_info.c` | `xdr { src-id }`, `conflict-resolve-writes`, `xdr-tomb-raider-period` 허용. 서버의 `dc` 컨텍스트는 거부한다. |
+| `as/src/base/cfg.c`, `cfg_info.c` | `xdr { src-id }`, `conflict-resolve-writes`, `xdr-tomb-raider-period` 허용. 서버의 `dc` 컨텍스트는 거부한다. XDR ns의 `conflict-resolution-policy`를 `generation`으로 바꾸는 동적 설정은 거부한다. |
 | `as/src/base/xdr_ce.c` | 훅을 xdr_ext에 연결한다. XDR로 들어온 쓰기는 링에 넣지 않는다(루프 방지). |
 | `as/src/Makefile` | `xdr_ext.c` 빌드 |
 
 기동 검사:
 - `conflict-resolve-writes true`인 namespace가 있는데 `src-id`가 없으면 기동하지 않는다.
 - XDR ns에 eviction이 설정되어 있어도 기동하지 않는다.
+- XDR ns의 `conflict-resolution-policy`는 `last-update-time`으로 고정한다(설정값과 무관). 클러스터 안의 migration과 duplicate resolution도 더 늦은 버전이 이기게 하기 위해서다. cold start와 replica 쓰기는 순정 CE도 이미 LUT 기준이다. 순정 기본값 `generation`이면, 영속 노드가 빠져 있는 사이 삭제 → cemetery 회수 → 재생성된 레코드에 대해 복귀한 노드의 옛 사본(generation이 더 큼)이 이겨서 이 DC만 옛 값으로 되돌아가고, 그 변경은 링에 들어가지 않으므로 다른 DC와 영구히 어긋난다. 레코드 LUT는 로컬 쓰기에서 `max(now, last+1)`, XDR 쓰기에서 `max(기존, 들어온 값)`이라 뒤로 가지 않는다. LUT가 같으면 generation으로 가린다(XDR 쓰기가 LUT를 올리지 않고 bin만 바꾼 경우).
 - XDR ns가 없으면 링도 만들지 않으므로 **stock CE와 똑같이 동작**한다.
 
 ## 6. 서버 ↔ 데몬 제어 프로토콜
@@ -166,9 +168,9 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 | 명령 | 요청 | 응답 / 의미 |
 |---|---|---|
 | `PULL` 1 | from-seq, max | 서버 epoch, 링 범위(oldest/start/end), `lost_upto_lut`, (digest, lut)[]. 데몬 커서가 oldest보다 뒤처졌으면 **gap**이다(7.2절). |
-| `READ_META` 2 | digest[] | 레코드마다 모든 bin과 stamp, tombstone, floor, void-time, rec-lut, cemetery 플래그 |
-| `SCAN` 3 | 파티션 범위, since-LUT, [masters-only], [resume digest] | `last_update > since`인 레코드의 digest. 파티션당 `CE_XDR_SCAN_MAX`(기본 20만)를 넘으면 잘라서 주고, 데몬이 마지막 digest부터 이어서 요청한다. masters-only면 이 노드가 master가 아닌 파티션은 빈 결과로 끝난다. |
-| `SET_SAFE_LUT` 4 | lut | tomb raider가 이 값보다 오래된 cemetery를 회수한다. 단조 증가만 허용한다. |
+| `READ_META` 2 | digest[], [플래그 `0x01 BUDGET`] | 레코드마다 found(0 없음, 1 있음, 2 읽기 오류, 3 읽지 않음)와 모든 bin, stamp, tombstone, floor, void-time, rec-lut, cemetery 플래그. BUDGET이면 응답이 8MiB를 넘은 뒤의 digest는 읽지 않고 found 3으로 돌려준다(첫 레코드는 항상 읽는다). 데몬은 그것들을 다시 요청한다. |
+| `SCAN` 3 | 파티션 범위, since-LUT, [masters-only], [resume digest], [플래그 `0x01 BUDGET`] | `last_update > since`인 레코드의 digest. 파티션당 `CE_XDR_SCAN_MAX`(기본 20만)를 넘으면 잘라서 주고, 데몬이 마지막 digest부터 이어서 요청한다. BUDGET이면 응답 전체가 그 2배를 넘은 뒤의 파티션은 (미완료, 0건)으로 돌려주고 데몬이 처음부터 다시 요청한다. masters-only면 이 노드가 master가 아닌 파티션은 빈 결과로 끝난다. |
+| `SET_SAFE_LUT` 4 | lut | tomb raider가 이 값보다 오래된 cemetery를 회수한다. 단조 증가만 허용하고, 서버 시각 − 1초를 넘지 못한다. |
 | `STATUS` 5 | — | 서버 epoch, 링 next/lost/overwritten, src-id, safe-LUT, tombstone 수, 회수 수, 서버 시각, 레코드 수 |
 | `CLUSTER` 6 | — | 클러스터 키, 자기 node-id, at-rest 여부, master 파티션 수, succession 노드 목록, **master 파티션 비트맵(4096비트)** |
 
@@ -186,7 +188,7 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 | 구성요소 | 역할 |
 |---|---|
 | shipper (peer당 1) | 연결(스트림 N개, TLS, HELLO)과 PULL → digest 중복 제거 → READ_META → delta 선별 → BATCH 전송을 맡는다. 배치는 스트림에 round-robin으로 나누고 최대 `max-inflight-batches`(64)개를 ack 없이 보내 WAN RTT를 숨긴다. heartbeat로 자기 LST와 클러스터 LST를 알린다. 복구, scan catch-up, handoff 스캔도 실행한다. |
-| receiver | 연결마다 하나씩 둔다. 프레임을 해석해 배치를 **apply pool**에 넘긴다. 배치는 동시에 적용해도 LWW라 결과가 같다. ack는 연결별 acker가 순서대로 보낸다. 일시 오류는 재시도한다. |
+| receiver | 연결마다 하나씩 둔다(최대 `max-connections`). 프레임을 해석해 배치를 **apply pool**에 넘긴다. 배치는 동시에 적용해도 LWW라 결과가 같다. ack는 연결별 acker가 순서대로 보낸다. 일시 오류는 재시도한다. HELLO를 받기 전에는 64KiB 프레임만 읽고, TLS 핸드셰이크와 HELLO를 `peer-timeout-ms` 안에 마치지 못한 연결은 끊는다. 연결이 끊기면 그 연결이 넣어 둔 배치는 적용하지 않고 버린다(보낸 쪽이 다시 보낸다). |
 | apply pool | `apply-threads`(32)개 워커가 레코드마다 파티션 master 노드 연결로 XDR write를 보낸다(워커마다 노드별 연결). master를 모르거나 접속이 실패하면 로컬 노드로 보내고, 그 노드는 5초 동안 피한다. |
 | router (1초) | 로컬 노드의 `node`, `peers-clear-std`로 클러스터 노드 주소를, 노드마다 `replicas:max=1`로 master 비트맵을 얻어 파티션 → 노드 표를 만든다. 같은 파티션을 두 노드가 주장하면 regime이 큰 쪽을 쓴다. |
 | admin | `admin-listen`(기본 127.0.0.1:3101)에서 STATS/PAUSE를 받는다(평문). |
@@ -195,7 +197,11 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 
 ### 7.2 LST와 전송 경로
 
-**LST**(last shipped time)는 "이 stamp보다 작은 로컬 변경은 모두 peer에 반영됐다"는 기준선이다. 링을 다 비웠으면 `now − lst-margin-ms`, 덜 비웠으면 `min(now, 배치 최대 lut) − margin`으로 올린다. margin은 링에 아직 들어오지 않은 진행 중 쓰기를 감안한 여유다.
+**LST**(last shipped time)는 "이 stamp보다 작은 로컬 변경은 모두 peer에 반영됐다"는 기준선이다. shipper는 STATUS를 볼 때마다 (링 next-seq, 서버 시각) 쌍을 **mark**로 기억한다. 그 seq 아래의 변경은 모두 그 시각까지 일어났고, 그 뒤의 변경은 그 시각 이후로 찍힌다. 링을 어떤 mark의 seq까지 보내고 ack를 받으면 LST를 `그 mark의 시각 − lst-margin-ms`로 올린다. margin은 링에 아직 들어오지 않은 진행 중 쓰기를 감안한 여유다. 보낸 레코드의 stamp로는 올리지 않는다. 초당 1,000번 넘게 쓰이는 레코드의 stamp는 시계보다 앞서 가기 때문이다(HLC).
+
+**종료**: SIGTERM을 받으면 shipper, publisher, listener를 join하고, 받은 연결들의 소켓을 닫아 그 스레드들이 모두 끝나기를 기다린 다음 apply pool과 router를 join한다. ack를 받지 못한 배치는 상대가 다시 보낸다(멱등).
+
+**메모리**: 데몬이 계속 쥐는 것은 스트림별 zstd 문맥, peer별 ack 캐시(약 10MB), 스레드 스택뿐이고 큐는 없다. 배치와 레코드 버퍼는 처리하는 동안만 산다. 기동할 때 glibc의 mmap·trim 임계값을 128KiB로 고정한다. 고정하지 않으면 glibc가 큰 버퍼를 처음 해제할 때 임계값을 그 크기(최대 32·64MiB)로 올리고, 그 뒤로는 스레드별 arena(apply 스레드 32개 등)가 각자 그만큼의 빈 메모리를 계속 쥔다. 700KB 레코드 450건을 받은 뒤 상주 메모리가 180MB에 머물던 것이 고정 후 34MB로 돌아온다. publisher가 60초마다 `malloc_trim`도 부른다.
 
 ```
                  ┌─────────────── normal ───────────────┐
@@ -373,8 +379,12 @@ UDF 삭제는 floor 없이 bin tombstone만 남긴다. batch 삭제와 내부 �
 |---|---|---|
 | WAN 단절 / blackhole | send/recv 타임아웃(`peer-timeout-ms` 10초), keepalive | 재연결(주소 순환, 백오프 ≤ 1초) 후 LST부터 복구한다. 단절 중에는 tombstone이 보존된다. |
 | 데몬 재시작 | — | checkpoint의 LST(같은 노드와 retain 안의 노드 기록 중 floor)부터 복구한다. |
-| 로컬 서버 재시작 | STATUS/PULL의 서버 epoch 변경 | 링을 신뢰하지 않고 LST부터 복구한다. |
+| 로컬 서버 재시작 | STATUS/PULL의 서버 epoch 변경 | 링을 신뢰하지 않고 LST부터 복구한다. 영속 ns는 cold start가 XDR 상태를 되살리고 클러스터 epoch 레코드도 남으므로 상대 DC는 전량 재전송을 하지 않는다. |
+| 큰 레코드 | READ_META 응답 예산(found 3) | 응답 하나(수 MiB)를 배치 하나로 보내고 나머지를 다시 요청한다. ack 대기 중인 배치는 개수와 바이트(64MiB)로 제한한다. |
+| 읽지 못하는 로컬 레코드 | READ_META found 2 | 3번 다시 읽고, 그래도 안 되면 ERROR 로그(digest)를 남기고 건너뛴다(`peer_read_errors_total`). 레코드 하나가 복제 전체를 세우지 않게 한다. |
+| 말이 없거나 과도한 연결 | HELLO 전 기한, 프레임 상한, `max-connections` | 끊는다(`inbound_rejected_total`). |
 | 링 overflow | 커서 < oldest | LST부터 SCAN으로 메운다. |
+| 영속 노드가 옛 사본을 들고 복귀 | migration | XDR ns는 `last-update-time`으로 가리므로 더 늦은 버전이 남는다(5장 기동 검사). cemetery가 회수된 뒤 **재생성되지 않은** 삭제는 그 노드의 옛 사본이 되살아날 수 있다(README 6장). |
 | 노드 장애, migration | CLUSTER 비트맵 | 9.4절의 handoff 스캔 |
 | 데몬이 없는 노드 | `nodes_reporting < cluster_size` | 클러스터 LST를 모르는 것으로 보고 회수를 멈춘다(`CeXdrNodeNotReporting`). |
 | 원격 클러스터 데이터 유실 | HELLO_ACK/HB_ACK epoch 변경 | LST를 0으로 되돌리고 `resync_all`로 전량 재전송한다. |
@@ -385,7 +395,7 @@ UDF 삭제는 floor 없이 bin tombstone만 남긴다. batch 삭제와 내부 �
 ### 12.1 패키지와 설치되는 것
 
 ```
-aerospike-ce-xdr-server-8.1.2.5-2-<distro>        aerospike-ce-xdr-8.1.2.5-2-<distro>
+aerospike-ce-xdr-server-8.1.2.5-3-<distro>        aerospike-ce-xdr-8.1.2.5-3-<distro>
  ├ /usr/bin/asd (patched), asd-coldstart           ├ /usr/bin/aerospike-ce-xdr
  ├ /usr/lib/systemd/system/aerospike.service       ├ /usr/lib/systemd/system/aerospike-ce-xdr.service
  ├ /etc/aerospike/aerospike.conf        (conffile) │    (DynamicUser, After=aerospike.service, not enabled)
@@ -404,7 +414,7 @@ aerospike-ce-xdr-server-8.1.2.5-2-<distro>        aerospike-ce-xdr-8.1.2.5-2-<di
 
 - 버전은 **하나**다. `VERSION`이 고정한 CE 버전이고, 이것이 릴리스 버전이자 패키지·데몬 버전이다.
 - 빌드할 upstream 커밋은 `packaging/server.commit`에 둔다.
-- 같은 서버에서 XDR만 고친 재릴리스는 `8.1.2.5-2`처럼 리비전을 붙인다.
+- 같은 서버에서 XDR만 고친 재릴리스는 `8.1.2.5-3`처럼 리비전을 붙인다.
 - `asd --version`은 upstream과 같은 `8.1.2.5`를 보여 준다(도구 호환).
 - `packaging/update_server.sh`가 upstream master의 "Publish CE vX to master" 커밋에서 최신 공개 CE를 찾는다. 공개되지 않은 submodule을 참조하는 vX 태그(예: v8.2.0.0)는 건너뛴다.
 
@@ -443,3 +453,9 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
 | delta 안전장치 | 서버가 "없는 레코드에 delta"를 거부 → need-full 재전송 | 원격에서 만료·유실된 레코드가 일부 bin만으로 되살아나지 않게 한다. LST는 전체 재전송 ack 뒤에만 오른다. |
 | 다중 스트림 | 같은 원격 데몬에 N개, 전역 FIFO ack | 장거리·손실 링크에서 TCP 하나의 창과 손실 복구가 병목이었다. 순서가 필요 없는 LWW라 ack 순서만 지키면 된다. |
 | 수신 적용 | 파티션 master로 직접(router) | 로컬 노드 경유 시 6대 클러스터에서 약 5/6이 proxy 한 번을 더 거쳤다. 표가 틀려도 서버 proxy가 있어 정확성과 무관하다. |
+| 영속 스토리지 | cold start에서 XDR 상태(XDR 쓰기 여부, cemetery)를 파일에서 복원 | CE는 재시작이 항상 cold start다. 복원하지 않으면 재시작한 노드에서 삭제(cemetery)가 풀려 지운 레코드가 되살아난다. |
+| 클러스터 내부 충돌 해소 | XDR ns는 `last-update-time` 고정 | 순정 기본값 `generation`이면 옛 사본을 들고 복귀한 영속 노드가 재생성된 레코드를 덮어썼다(클러스터 테스트로 발견). DC 간 LWW와 같은 기준을 쓴다. |
+| 큰 레코드 | 서버 응답 예산 + in-flight 바이트 상한 | `batch-records` 개수만으로 끊으면 큰 레코드에서 응답이 한도를 넘어 전송이 멈췄다. 크기로 끊으면 레코드 크기와 무관하게 배치가 수 MiB에 머문다. |
+| LST 산정 | (링 seq, 시각) 표식이 ack된 지점까지 | 보낸 레코드의 최대 LUT를 쓰면 뜨거운 키의 앞서 간 HLC가 LST를 미래로 밀었다. |
+| 인증 전 연결 | 프레임 64KiB, 기한, 연결 수 상한 | 키가 없는 상대가 메모리와 스레드를 잡아 둘 수 없게 한다. 방화벽이 1차 방어이고 이것은 2차다. |
+| 데몬 할당자 | glibc mmap·trim 임계값 128KiB 고정 + 주기적 `malloc_trim` | 동적 임계값은 큰 레코드를 한 번 받은 뒤 스레드별 arena가 빈 메모리를 계속 쥐게 했다(상주 180MB → 34MB). |

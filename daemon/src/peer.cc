@@ -14,6 +14,37 @@ constexpr uint8_t BIN_SRC = 0x02;
 constexpr uint8_t BIN_LUT_EQ = 0x04;
 constexpr uint8_t BIN_INT = 0x08;
 
+// What the server accepts - anything else is not a record of ours (and a
+// longer bin name would not even fit the op header's length byte).
+constexpr size_t MAX_BIN_NAME = 15;
+constexpr size_t MAX_SET_NAME = 63;
+constexpr uint32_t MAX_BATCH_RECORDS = 1u << 20;
+// Decoded bins cost far more memory than their bytes on the wire (a bin
+// tombstone: 3 bytes -> a BinMeta) - bound a batch's total. No sender
+// builds batches anywhere near this.
+constexpr uint64_t MAX_BATCH_BINS = 1u << 24;
+// Smallest encodings - a count can't promise more than the bytes left hold.
+constexpr size_t MIN_REC_V3 = 24;
+constexpr size_t MIN_BIN_V3 = 3;
+constexpr size_t MIN_REC_V2 = 40;
+constexpr size_t MIN_BIN_V2 = 17;
+
+bool
+names_ok(const RecMeta& rec)
+{
+	if (rec.set.size() > MAX_SET_NAME) {
+		return false;
+	}
+
+	for (const auto& b : rec.bins) {
+		if (b.name.empty() || b.name.size() > MAX_BIN_NAME) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
 void
 encode_record(Writer& w, const RecMeta& rec, uint64_t& prev_lut)
 {
@@ -98,14 +129,14 @@ decode_record(Reader& r, RecMeta& rec, uint64_t& prev_lut)
 
 	uint64_t n = r.uv();
 
-	if (n > 0xffff) {
+	if (! r.ok() || n > 0xffff || n > r.left() / MIN_BIN_V3) {
 		return false;
 	}
 
 	rec.bins.clear();
 
 	if (n == 0) {
-		return r.ok();
+		return names_ok(rec);
 	}
 
 	uint8_t rsrc = r.u8();
@@ -142,7 +173,7 @@ decode_record(Reader& r, RecMeta& rec, uint64_t& prev_lut)
 		rec.bins.push_back(std::move(b));
 	}
 
-	return r.ok();
+	return r.ok() && names_ok(rec);
 }
 
 bool
@@ -161,6 +192,12 @@ decode_record_v2(Reader& r, RecMeta& rec)
 
 	rec.bins.clear();
 
+	if (! r.ok() || n > r.left() / MIN_BIN_V2) {
+		return false;
+	}
+
+	rec.bins.reserve(n);
+
 	for (uint16_t i = 0; i < n && r.ok(); i++) {
 		BinMeta b;
 
@@ -173,7 +210,7 @@ decode_record_v2(Reader& r, RecMeta& rec)
 		rec.bins.push_back(std::move(b));
 	}
 
-	return r.ok();
+	return r.ok() && names_ok(rec);
 }
 
 } // namespace
@@ -196,19 +233,26 @@ encode_batch(Writer& w, uint64_t id, const std::vector<RecMeta>& recs)
 bool
 decode_batch(Reader& r, uint8_t version, uint64_t& id, std::vector<RecMeta>& recs)
 {
+	uint64_t n_bins = 0;
+
+	recs.clear();
+
 	if (version == 2) {
 		id = r.u64le();
 
 		uint32_t n = r.u32le();
 
-		if (n > (1u << 20)) {
+		if (! r.ok() || n > MAX_BATCH_RECORDS || n > r.left() / MIN_REC_V2) {
 			return false;
 		}
 
 		recs.resize(n);
 
-		for (uint32_t i = 0; i < n && r.ok(); i++) {
-			decode_record_v2(r, recs[i]);
+		for (uint32_t i = 0; i < n; i++) {
+			if (! decode_record_v2(r, recs[i]) ||
+					(n_bins += recs[i].bins.size()) > MAX_BATCH_BINS) {
+				return false;
+			}
 		}
 
 		return r.ok();
@@ -219,14 +263,15 @@ decode_batch(Reader& r, uint8_t version, uint64_t& id, std::vector<RecMeta>& rec
 	uint64_t n = r.uv();
 	uint64_t prev = r.uv();
 
-	if (n > (1u << 20)) {
+	if (! r.ok() || n > MAX_BATCH_RECORDS || n > r.left() / MIN_REC_V3) {
 		return false;
 	}
 
 	recs.resize((size_t)n);
 
-	for (uint64_t i = 0; i < n && r.ok(); i++) {
-		if (! decode_record(r, recs[(size_t)i], prev)) {
+	for (uint64_t i = 0; i < n; i++) {
+		if (! decode_record(r, recs[(size_t)i], prev) ||
+				(n_bins += recs[(size_t)i].bins.size()) > MAX_BATCH_BINS) {
 			return false;
 		}
 	}
@@ -269,7 +314,7 @@ decode_ack(Reader& r, BatchAck& a)
 
 	uint64_t n = r.uv();
 
-	if (n > (1u << 20)) {
+	if (! r.ok() || n > MAX_BATCH_RECORDS || n > r.left() / sizeof(Digest)) {
 		return false;
 	}
 

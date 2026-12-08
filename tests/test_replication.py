@@ -1,12 +1,14 @@
 """Basic shipping in both directions, data types, keys, bin ops, no loops."""
 
+import os
 import time
 
 import aerospike
 from aerospike_helpers.operations import list_operations as lops
 from aerospike_helpers.operations import operations as ops
 
-from conftest import NS, DC1, DC2, daemon_stats, get_bins, key_send, wait_until
+from conftest import (NS, DC1, DC2, daemon_hosts, daemon_stats, get_bins, key_send,
+                      wait_until)
 
 ALL_TYPES = {
     "i": 42,
@@ -117,3 +119,32 @@ def test_many_records(c1, c2, set_name):
                interval=0.5, msg=f"{n} records on both DCs")
     assert get_bins(c1, (NS, set_name, 1234)) == {"v": 1234, "src": 0}
     assert get_bins(c2, (NS, set_name, 1235)) == {"v": 1235, "src": 1}
+
+
+def test_large_records_in_one_burst(c1, c2, set_name, paused):
+    # More than the local node hands over in one answer (and, with
+    # batch-records 500, more than 256 MiB a batch if nothing split it):
+    # shipped a few MiB at a time, whatever the record size.
+    n, size = 450, 700_000
+    blob = os.urandom(size)
+    errors = sum(p["errors"] for h in daemon_hosts("dc1")
+                 for p in daemon_stats(h)["peers"])
+    try:
+        paused(True, hosts=tuple(daemon_hosts("dc1")))
+        for i in range(n):
+            c1.put((NS, set_name, i), {"b": blob, "i": i})
+        paused(False)
+
+        def arrived():
+            return all(c2.exists((NS, set_name, i))[1] is not None
+                       for i in range(0, n, 9)) and \
+                c2.exists((NS, set_name, n - 1))[1] is not None
+        wait_until(arrived, timeout=90, interval=0.5, msg="large records on dc2")
+        for i in (0, n // 2, n - 1):
+            assert get_bins(c2, (NS, set_name, i)) == {"b": bytearray(blob), "i": i}
+        assert sum(p["errors"] for h in daemon_hosts("dc1")
+                   for p in daemon_stats(h)["peers"]) == errors
+    finally:
+        # ~300 MiB a DC - not left behind for the tests that follow.
+        for c in (c1, c2):
+            c.truncate(NS, set_name, 0)

@@ -11,6 +11,7 @@ import os
 import socket
 import ssl
 import struct
+import time
 
 import pytest
 
@@ -118,6 +119,48 @@ def test_links_are_tls_compressed_multi_stream():
                 assert p["connected"] and p["tls"] and p["zstd"], p
                 assert p["auth"] == mode, p
                 assert p["streams"] == 2, p
+
+
+def test_every_stream_carries_heartbeats():
+    # An idle link: the receiver drops a stream it hears nothing on, so the
+    # heartbeat goes over each of them (every 500 ms on the test bed).
+    time.sleep(3)
+    for dc in ("dc1", "dc2"):
+        for h in daemon_hosts(dc):
+            inb = daemon_stats(h)["inbound"]
+            assert inb["max_idle_ms"] < 2500, (h, inb)
+    assert inbound_sum("dc1", "active") >= 2 and inbound_sum("dc2", "active") >= 2
+
+
+def authenticated_conn():
+    """A link the daemon accepts (this bed's key / certificate) - no hello yet."""
+    if link_mode() == "psk":
+        key = read_key("dc1-dc2")
+        return psk_conn(DC1, "dc2." + key_id(key), key)
+    return tls_conn(DC1, "dc2")
+
+
+def test_oversized_frame_before_hello_refused():
+    # Before the other end has said who it is, a frame is 64 KiB at most:
+    # the connection is closed on the header, nothing is read or buffered.
+    with authenticated_conn() as s:
+        s.sendall(struct.pack("<IB", 64 << 20, F_HELLO) + b"x" * 1024)
+        s.settimeout(5)
+        assert refused(lambda: s.recv(1) or None)
+    # ... while the same link is fine with a proper hello.
+    with authenticated_conn() as s:
+        s.sendall(hello("dc2", 2))
+        assert read_frame(s)[0] == F_HELLO_ACK
+
+
+def test_silent_connection_is_dropped():
+    # A connection that never says hello does not hold its thread: closed
+    # after the peer timeout (10 s on the test bed).
+    with authenticated_conn() as s:
+        s.settimeout(20)
+        t0 = time.time()
+        assert refused(lambda: s.recv(1) or None)
+        assert time.time() - t0 < 15
 
 
 def test_plaintext_to_peer_port_refused():
