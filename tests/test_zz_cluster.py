@@ -16,6 +16,7 @@ import urllib.request
 import aerospike
 import pytest
 
+from chaos import cluster_stable
 from conftest import (CLUSTER_NODES, NS, PREFIX, daemon_hosts, daemon_pause,
                       daemon_stats, dump_set, wait_until)
 
@@ -79,8 +80,9 @@ def count(client, set_name):
 
 def server_stat(client, name, context="statistics"):
     """A statistic summed over the nodes the client sees - None while one of
-    them does not answer (a node on its way out or in)."""
-    total = 0
+    them does not answer (a node on its way out or in). A name the servers
+    do not have is an error (read as 0 it would pass every "== 0" wait)."""
+    total, seen = 0, False
     try:
         for _, (err, resp) in client.info_all(context).items():
             if err is not None or not resp:
@@ -89,8 +91,10 @@ def server_stat(client, name, context="statistics"):
                 k, _, v = kv.partition("=")
                 if k == name:
                     total += int(v)
+                    seen = True
     except aerospike.exception.AerospikeError:
         return None
+    assert seen, f"the servers have no statistic {name!r} in {context!r}"
     return total
 
 
@@ -336,6 +340,51 @@ def test_converges_under_load_with_node_restart(docker_client, c1, c2, set_name)
 
     d1, _ = wait_until(same, timeout=120, interval=1, msg="DC1 == DC2")
     assert len(d1) > 0
+
+
+def test_cluster_stable_holds_only_after_migrations(docker_client, c1, c2, set_name):
+    """The gate every test and the upgrade scenario waits on before taking
+    the next node down: it must not open while the node that came back is
+    still being given its partitions (with replication factor 2 the next
+    stop would lose them)."""
+    wait_ready()
+    for i in range(3000):
+        c2.put((NS, set_name, i), {"v": i, "pad": "x" * 200})
+    wait_until(lambda: count(c1, set_name) == 3000, timeout=60, msg="shipped to dc1")
+    assert cluster_stable(c2, CLUSTER_NODES)
+
+    def migrating():
+        ctx = f"namespace/{NS}"
+        tx = server_stat(c2, "migrate_tx_partitions_remaining", ctx)
+        rx = server_stat(c2, "migrate_rx_partitions_remaining", ctx)
+        return None if tx is None or rx is None else tx + rx
+
+    stop_node(docker_client, "dc2", 2)           # memory only: it returns empty
+    try:
+        wait_until(lambda: server_stat(c2, "cluster_size") == (CLUSTER_NODES - 1) ** 2
+                   and migrating() == 0, timeout=60, interval=0.5,
+                   msg="dc2 settled without n2")
+        assert not cluster_stable(c2, CLUSTER_NODES)        # a node is missing
+    finally:
+        container(docker_client, "server", "dc2", 2).start()
+    saw_migrating = opened_early = False
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        stable = cluster_stable(c2, CLUSTER_NODES)
+        left = migrating()
+        if left:
+            saw_migrating = True
+            opened_early |= stable
+        if stable:
+            break
+        time.sleep(0.05)
+    container(docker_client, "daemon", "dc2", 2).restart(timeout=5)
+    assert stable, "dc2 did not become stable again"
+    assert saw_migrating, "n2 had nothing to get back - the check was not exercised"
+    assert not opened_early, "cluster_stable held while partitions were still migrating"
+    assert migrating() == 0
+    wait_ready(180)
+    wait_until(lambda: count(c2, set_name) == 3000, timeout=60, msg="dc2 whole again")
 
 
 def _metrics(host):

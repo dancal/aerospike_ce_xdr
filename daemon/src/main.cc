@@ -1,6 +1,8 @@
 // aerospike-ce-xdr - CE XDR daemon entry point.
 //
 //   aerospike-ce-xdr --config <file>                 run the daemon
+//   aerospike-ce-xdr --check-config <file>           load the configuration (key files,
+//                                                    certificates) and exit - 0 if it is valid
 //   aerospike-ce-xdr --stats <host:port>             print a daemon's stats (JSON)
 //                                                    (its admin-listen, default 127.0.0.1:3101)
 //   aerospike-ce-xdr --pause <host:port> on|off      stop / resume a daemon's shipping
@@ -79,6 +81,7 @@ usage()
 {
 	fprintf(stderr,
 			"usage: aerospike-ce-xdr --config <file>\n"
+			"       aerospike-ce-xdr --check-config <file>\n"
 			"       aerospike-ce-xdr --stats <host:port>\n"
 			"       aerospike-ce-xdr --pause <host:port> on|off\n"
 			"       aerospike-ce-xdr --gen-key > /etc/aerospike-ce-xdr/<dc1>-<dc2>.key\n"
@@ -116,7 +119,10 @@ main(int argc, char** argv)
 		return admin(argv[2], F_PAUSE, p);
 	}
 
-	if (argc != 3 || (strcmp(argv[1], "--config") != 0 && strcmp(argv[1], "-c") != 0)) {
+	bool check_only = argc == 3 && strcmp(argv[1], "--check-config") == 0;
+
+	if (! check_only && (argc != 3 ||
+			(strcmp(argv[1], "--config") != 0 && strcmp(argv[1], "-c") != 0))) {
 		usage();
 		return 2;
 	}
@@ -127,6 +133,26 @@ main(int argc, char** argv)
 	if (! load_config(argv[2], cfg, err)) {
 		fprintf(stderr, "config error: %s\n", err.c_str());
 		return 2;
+	}
+
+	if (check_only) {
+		// Everything the daemon reads before it connects anywhere: the file,
+		// the key files, the certificates (does the key match the chain?).
+		Tls tls;
+
+		if (! tls.init(cfg, err)) {
+			fprintf(stderr, "config error: TLS setup failed: %s\n", err.c_str());
+			return 2;
+		}
+
+		printf("%s: ok (dc-name %s, namespace %s, %zu peer%s, link %s)\n", argv[2],
+				cfg.dc_name.c_str(), cfg.ns.c_str(), cfg.peers.size(),
+				cfg.peers.size() == 1 ? "" : "s",
+				! cfg.tls_on() ? "not encrypted" :
+						cfg.peer_keys.empty() ? "certificates" :
+								cfg.tls_cert.empty() ? "pre-shared key" :
+										"pre-shared key + certificates");
+		return 0;
 	}
 
 	log_set_level(cfg.log_level);

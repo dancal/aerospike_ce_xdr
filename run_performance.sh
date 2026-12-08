@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CE XDR performance / resilience runner - repeatable, results kept in
 # perf_results/<stamp>/ and appended to perf_results/history.csv; each run is
-# compared with the previous run of the same scenario.
+# compared with the recent runs (up to 8) of the same scenario.
 #
 #   ./run_performance.sh                    # standard: steady,oneway,bidir,wan_steady,wan,partition (~8 min)
 #   ./run_performance.sh --quick            # steady,oneway,partition, short (~3 min)
@@ -17,7 +17,8 @@
 #          --wan-rtt-ms MS --ocean-rtt-ms MS --ocean-loss-pct P --ocean-mbit N
 #          --ocean-rate N --steady-rate N --partition-sec S --partition-rate N --threshold F
 #          --label TXT --rebuild --repeat N --interval S --fresh
-# Exit: 0 ok, 1 not converged, 3 regression vs previous run (>threshold).
+# Exit: 0 ok, 1 not converged, 3 regression: worse than the worst of the recent
+#       runs by more than the threshold.
 set -euo pipefail
 cd "$(dirname "$0")"
 

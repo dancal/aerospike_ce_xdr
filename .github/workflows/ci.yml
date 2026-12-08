@@ -1,0 +1,50 @@
+# Verify every push and pull request with ./verify.sh quick: static checks
+# (patch / version / documentation consistency), the daemon's unit tests and
+# codec fuzzer under ASan/UBSan, the patched server and the daemon built from
+# this tree, and the fast suite on the single-node bed.
+#
+#   Actions > ci > Run workflow, level "standard" or "full" (or stage names)
+#   for the longer levels - they are meant to be run before a release.
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      level:
+        description: "verify.sh level or stages (quick | standard | full | e.g. 'unit asan')"
+        default: quick
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the upgrade stage builds the previous release from history
+      - name: kernel module for the link delay / loss faults (tc netem)
+        run: |
+          sudo modprobe sch_netem ||
+            (sudo apt-get update -q && sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem) ||
+            echo "no sch_netem here - stages that degrade the link (chaos, perf) will fail"
+      - name: verify
+        env:
+          LEVEL: ${{ inputs.level || 'quick' }}
+        run: ./verify.sh $LEVEL
+      - name: logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-logs
+          path: logs/verify
+          if-no-files-found: ignore

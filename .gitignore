@@ -3,6 +3,7 @@ temps/
 # build outputs
 docker/build/
 daemon/build/
+daemon/build-*/
 # release packages (packaging/build_packages.sh)
 dist/
 logs/

@@ -1,9 +1,9 @@
 diff --git a/as/include/base/xdr_ext.h b/as/include/base/xdr_ext.h
 new file mode 100644
-index 00000000..49908467
+index 00000000..d7a2544e
 --- /dev/null
 +++ b/as/include/base/xdr_ext.h
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,185 @@
 +/*
 + * xdr_ext.h
 + *
@@ -142,6 +142,17 @@ index 00000000..49908467
 +void xdr_ext_apply_floor(struct as_storage_rd_s* rd);
 +
 +uint64_t xdr_ext_safe_lut(const struct as_namespace_s* ns);
++
++// Storage devices (files) of an XDR namespace carry this mark in their header
++// (drv_prefix.flags). Their records hold bin metadata and bin cemeteries that
++// a stock CE server cannot read: at cold start it would skip them, with a
++// warning each, and serve whatever older copies are left on the device -
++// stale values, deleted records back. A stock server knows the single-bin
++// flag and refuses to start on such a device, which is what must happen; the
++// second flag tells this server that the device is one of its own. The mark
++// stays when XDR is turned off later - the records are still there.
++#define XDR_EXT_DEVICE_FLAG 0x80
++#define XDR_EXT_DEVICE_MARK (XDR_EXT_DEVICE_FLAG | 0x02) // | DRV_HEADER_FLAG_SINGLE_BIN
 +
 +// Bin cemeteries are tombstones, not objects (namespace & partition stats).
 +void xdr_ext_count_cemetery(struct as_namespace_s* ns,
@@ -1836,7 +1847,7 @@ index eb106965..6d563ac5 100644
  	// Charge the currently-indexed size - the caller's tail then applies its
  	// (new - old) delta, so the set is charged the new size exactly once.
 diff --git a/as/src/storage/drv_mem_ce.c b/as/src/storage/drv_mem_ce.c
-index a8aaa922..6508621e 100644
+index a8aaa922..dc113db7 100644
 --- a/as/src/storage/drv_mem_ce.c
 +++ b/as/src/storage/drv_mem_ce.c
 @@ -37,6 +37,7 @@
@@ -1847,7 +1858,35 @@ index a8aaa922..6508621e 100644
  #include "storage/drv_common.h"
  #include "storage/flat.h"
  #include "storage/storage.h"
-@@ -142,6 +143,10 @@ cold_start_record_update(drv_mems* mems, const as_flat_record* flat,
+@@ -93,15 +94,26 @@ resume_or_create_stripe(drv_mem* mem, const drv_header* shadow_header)
+ void
+ header_validate_cfg(const as_namespace* ns, drv_mem* mem, drv_header* header)
+ {
+-	if ((header->generic.prefix.flags & DRV_HEADER_FLAG_SINGLE_BIN) != 0) {
++	// CE XDR - the single-bin flag of a device of ours is the mark that keeps
++	// a stock server off it (XDR_EXT_DEVICE_MARK).
++	if ((header->generic.prefix.flags & XDR_EXT_DEVICE_FLAG) == 0 &&
++			(header->generic.prefix.flags & DRV_HEADER_FLAG_SINGLE_BIN) != 0) {
+ 		cf_crash(AS_DRV_MEM,
+ 				"device has 'single-bin' data but 'single-bin' is no longer supported");
+ 	}
++
++	if (ns->conflict_resolve_writes) {
++		header->generic.prefix.flags |= XDR_EXT_DEVICE_MARK;
++	}
+ }
+ 
+ void
+ header_init_cfg(const as_namespace* ns, drv_mem* mem, drv_header* header)
+ {
++	// CE XDR - see XDR_EXT_DEVICE_MARK.
++	if (ns->conflict_resolve_writes) {
++		header->generic.prefix.flags |= XDR_EXT_DEVICE_MARK;
++	}
+ }
+ 
+ void
+@@ -142,6 +154,10 @@ cold_start_record_update(drv_mems* mems, const as_flat_record* flat,
  	cf_assert(r->rblock_id != 0, AS_DRV_MEM, "invalid rblock-id");
  
  	block_free(&mems->mems[r->file_id], r->rblock_id, r->n_rblocks, "record-add");
@@ -1858,7 +1897,7 @@ index a8aaa922..6508621e 100644
  }
  
  conflict_resolution_pol
-@@ -169,11 +174,16 @@ cold_start_set_unrepl_stat(as_namespace* ns)
+@@ -169,11 +185,16 @@ cold_start_set_unrepl_stat(as_namespace* ns)
  void
  cold_start_init_xdr_state(const as_flat_record* flat, as_record* r)
  {
@@ -1876,7 +1915,7 @@ index a8aaa922..6508621e 100644
  
  void
 diff --git a/as/src/storage/drv_ssd_ce.c b/as/src/storage/drv_ssd_ce.c
-index 7e12810a..00bb48a9 100644
+index 7e12810a..1970eab8 100644
 --- a/as/src/storage/drv_ssd_ce.c
 +++ b/as/src/storage/drv_ssd_ce.c
 @@ -30,6 +30,7 @@
@@ -1887,7 +1926,35 @@ index 7e12810a..00bb48a9 100644
  #include "storage/drv_common.h"
  #include "storage/flat.h"
  #include "storage/storage.h"
-@@ -90,6 +91,10 @@ ssd_cold_start_record_update(drv_ssds* ssds, const as_flat_record* flat,
+@@ -45,15 +46,26 @@ ssd_resume_devices(drv_ssds* ssds)
+ void
+ ssd_header_init_cfg(const as_namespace* ns, drv_ssd* ssd, drv_header* header)
+ {
++	// CE XDR - see XDR_EXT_DEVICE_MARK.
++	if (ns->conflict_resolve_writes) {
++		header->generic.prefix.flags |= XDR_EXT_DEVICE_MARK;
++	}
+ }
+ 
+ void
+ ssd_header_validate_cfg(const as_namespace* ns, drv_ssd* ssd, drv_header* header)
+ {
+-	if ((header->generic.prefix.flags & DRV_HEADER_FLAG_SINGLE_BIN) != 0) {
++	// CE XDR - the single-bin flag of a device of ours is the mark that keeps
++	// a stock server off it (XDR_EXT_DEVICE_MARK).
++	if ((header->generic.prefix.flags & XDR_EXT_DEVICE_FLAG) == 0 &&
++			(header->generic.prefix.flags & DRV_HEADER_FLAG_SINGLE_BIN) != 0) {
+ 		cf_crash(AS_DRV_SSD,
+ 				"device has 'single-bin' data but 'single-bin' is no longer supported");
+ 	}
++
++	if (ns->conflict_resolve_writes) {
++		header->generic.prefix.flags |= XDR_EXT_DEVICE_MARK;
++	}
+ }
+ 
+ void
+@@ -90,6 +102,10 @@ ssd_cold_start_record_update(drv_ssds* ssds, const as_flat_record* flat,
  
  	ssd_block_free(&ssds->ssds[r->file_id], r->rblock_id, r->n_rblocks,
  			"record-add");
@@ -1898,7 +1965,7 @@ index 7e12810a..00bb48a9 100644
  }
  
  void
-@@ -102,7 +107,8 @@ ssd_cold_start_adjust_cenotaph(as_namespace* ns, const as_flat_record* flat,
+@@ -102,7 +118,8 @@ ssd_cold_start_adjust_cenotaph(as_namespace* ns, const as_flat_record* flat,
  void
  ssd_cold_start_drop_cenotaphs(as_namespace* ns)
  {
@@ -1908,7 +1975,7 @@ index 7e12810a..00bb48a9 100644
  }
  
  conflict_resolution_pol
-@@ -126,7 +132,9 @@ ssd_cold_start_set_unrepl_stat(as_namespace* ns)
+@@ -126,7 +143,9 @@ ssd_cold_start_set_unrepl_stat(as_namespace* ns)
  void
  ssd_cold_start_init_xdr_state(const as_flat_record* flat, as_record* r)
  {

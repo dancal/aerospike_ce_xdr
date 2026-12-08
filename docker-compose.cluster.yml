@@ -141,6 +141,8 @@ services:
     volumes:
       - ./tests:/tests
       - ./config/tls:/tls:ro
+      # README / monitoring rules for the documentation checks (test_bed.py).
+      - .:/repo:ro
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["pytest", "-v", "-p", "no:cacheprovider", "-m", "not slow"]
 

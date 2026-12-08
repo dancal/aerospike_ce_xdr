@@ -145,7 +145,7 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 |---|---|
 | `as/include/base/xdr_ext.h`, `as/src/base/xdr_ext.c` (신규) | 변경 링, type-5 제어 명령(6장)과 응답 예산, tomb raider, floor/tombstone 헬퍼, stamp 인코딩, cold start용 cemetery 복원 헬퍼 |
 | `as/src/transaction/rw_utils_ce.c` | bin 단위 resolve, stamp 적용, 삭제를 쓰기로 변환, HLC, void-time LWW, 실패 시 unwind. field 251(void-time + rec-lut + 플래그) 처리, 없는 레코드에 온 delta는 `NOT_FOUND`로 거부. XDR 쓰기의 stamp 검증(40비트 이내, 시계 + 7일 이내), 로컬 쓰기의 skew 상한(다른 DC가 찍은 stamp만 따진다) |
-| `as/src/storage/drv_common_ce.c`, `drv_ssd_ce.c`, `drv_mem_ce.c` | **cold start**: 파일에서 읽은 레코드의 `xdr_write`, cemetery 비트와 tombstone 통계를 인덱스에 되살린다. 같은 레코드의 더 새 버전을 만나 live ↔ cemetery가 바뀌는 경우도 맞춘다. cemetery는 set index에 넣지 않는다. cold start가 끝나면 `xdr_ext_cold_start_done()`을 부른다: `conflict-resolve-writes`가 꺼진 ns에 cemetery가 남아 있으면(예전에 켜져 있던 ns) 그때 모두 버린다 — 로드 중에는 옛 사본을 가리는 역할을 하고, 그 뒤에는 회수할 주체(safe-LUT)가 없기 때문이다. |
+| `as/src/storage/drv_common_ce.c`, `drv_ssd_ce.c`, `drv_mem_ce.c` | **cold start**: 파일에서 읽은 레코드의 `xdr_write`, cemetery 비트와 tombstone 통계를 인덱스에 되살린다. 같은 레코드의 더 새 버전을 만나 live ↔ cemetery가 바뀌는 경우도 맞춘다. cemetery는 set index에 넣지 않는다. cold start가 끝나면 `xdr_ext_cold_start_done()`을 부른다: `conflict-resolve-writes`가 꺼진 ns에 cemetery가 남아 있으면(예전에 켜져 있던 ns) 그때 모두 버린다 — 로드 중에는 옛 사본을 가리는 역할을 하고, 그 뒤에는 회수할 주체(safe-LUT)가 없기 때문이다. **장치 표식**: XDR ns는 device/file 헤더의 flags에 `0x80 | 0x02`를 세운다(`XDR_EXT_DEVICE_MARK`). `0x02`는 CE가 없앤 `single-bin`의 자리라, 순정 CE는 이 파일에서 "single-bin is no longer supported"로 기동을 거부한다. 패치 서버는 `0x80`이 함께 있으면 XDR 표식으로 보고 통과시킨다(`0x80` 없이 `0x02`만 있으면 순정과 똑같이 거부). 예전 빌드가 쓴 파일은 첫 기동 때 표식이 붙는다. |
 | `as/src/base/bin_ce.c`, `record_ce.c`, `as/src/storage/flat_ce.c` | bin tombstone 상태, cemetery 통계와 set-index 처리, src-id와 cemetery 플래그 영속화 |
 | `as/src/base/record.c` | **replica 쓰기는 링에 넣지 않는다.** 레코드는 그 쓰기를 실행한 master의 데몬만 보낸다. |
 | `as/src/transaction/write.c`, `read_touch.c`, `as/src/base/udf_record.c` | replace 시 기존 bin 읽기, read-touch와 UDF에서 bin LUT 고정. read-touch는 XDR이 쓴 레코드에서도 로컬 변경으로 링에 들어간다(TTL 연장 전파). |
@@ -431,6 +431,8 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
    version check ─▶ build+smoke × {ubuntu22.04, ubuntu24.04, debian12, el9} ─▶ GitHub Release
 ```
 
+릴리스 전에는 `./verify.sh full`을 통과시킨다(README 2.1절). 정적 일치 검사, 단위 테스트와 퍼저, 세 베드(단일, 3+3, 6+6)의 스위트, sanitizer 데몬으로 같은 스위트, 무작위 장애 + 오라클, 메모리, 이전 릴리스에서의 롤링 업그레이드, 데이터 파일 호환, 성능, 패키지를 단계별로 돌린다. push와 PR마다 `.github/workflows/ci.yml`이 `quick` 레벨을 돌린다.
+
 ## 13. 설계 결정 기록
 
 | 결정 | 선택 | 이유 |
@@ -454,6 +456,7 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
 | 다중 스트림 | 같은 원격 데몬에 N개, 전역 FIFO ack | 장거리·손실 링크에서 TCP 하나의 창과 손실 복구가 병목이었다. 순서가 필요 없는 LWW라 ack 순서만 지키면 된다. |
 | 수신 적용 | 파티션 master로 직접(router) | 로컬 노드 경유 시 6대 클러스터에서 약 5/6이 proxy 한 번을 더 거쳤다. 표가 틀려도 서버 proxy가 있어 정확성과 무관하다. |
 | 영속 스토리지 | cold start에서 XDR 상태(XDR 쓰기 여부, cemetery)를 파일에서 복원 | CE는 재시작이 항상 cold start다. 복원하지 않으면 재시작한 노드에서 삭제(cemetery)가 풀려 지운 레코드가 되살아난다. |
+| 순정 CE로의 되돌림 | XDR ns의 device/file 헤더에 표식(없어진 `single-bin` 플래그 + 0x80) → 순정 CE는 기동 거부 | 순정 CE는 XDR bin 메타와 cemetery가 든 레코드를 읽지 못한다. 표식이 없을 때는 그런 레코드를 건너뛰고 기동해, 파일에 남은 옛 사본(지운 레코드 포함)을 정상 데이터처럼 내줬다(스토리지 시나리오 테스트로 발견). 조용히 틀린 데이터를 주느니 멈추는 쪽을 택했다. 순정이 이미 검사하는 플래그를 써서 순정 쪽 수정이 필요 없다. |
 | 클러스터 내부 충돌 해소 | XDR ns는 `last-update-time` 고정 | 순정 기본값 `generation`이면 옛 사본을 들고 복귀한 영속 노드가 재생성된 레코드를 덮어썼다(클러스터 테스트로 발견). DC 간 LWW와 같은 기준을 쓴다. |
 | 큰 레코드 | 서버 응답 예산 + in-flight 바이트 상한 | `batch-records` 개수만으로 끊으면 큰 레코드에서 응답이 한도를 넘어 전송이 멈췄다. 크기로 끊으면 레코드 크기와 무관하게 배치가 수 MiB에 머문다. |
 | LST 산정 | (링 seq, 시각) 표식이 ack된 지점까지 | 보낸 레코드의 최대 LUT를 쓰면 뜨거운 키의 앞서 간 HLC가 LST를 미래로 밀었다. |

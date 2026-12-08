@@ -1,0 +1,24 @@
+# Compose override: the daemons of the single bed run the ASan + UBSan + LSan build
+# (daemon/build-asan - make SAN=asan; verify.sh asan does all of this):
+#
+#   docker compose -f docker-compose.yml -f tests/san/single-asan.yml up -d
+#
+# A sanitizer report goes to the container log and makes the daemon exit
+# non-zero when it stops; restart is off so that a crash stays visible.
+x-san: &san
+  image: aerospike-ce-xdr-devbuild:latest
+  restart: "no"
+  entrypoint: ["/san/aerospike-ce-xdr", "--config", "/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf"]
+  cap_add: [SYS_PTRACE]
+  security_opt: ["seccomp=unconfined"]
+  environment:
+    ASAN_OPTIONS: "detect_leaks=1:halt_on_error=0:detect_stack_use_after_return=1:strict_string_checks=1"
+    UBSAN_OPTIONS: "print_stacktrace=1"
+    LSAN_OPTIONS: "report_objects=1"
+services:
+  daemon-dc1:
+    <<: *san
+    volumes: ["./daemon/build-asan:/san:ro"]
+  daemon-dc2:
+    <<: *san
+    volumes: ["./daemon/build-asan:/san:ro"]

@@ -494,33 +494,51 @@ PROFILE_KEYS = ["scenario", "duration_s", "partition_s", "rate_per_dc",
                 "wan_rtt_ms", "wan_loss_pct", "wan_rate_mbit", "workers_per_dc"]
 
 
+RECENT = 8
+
+
 def compare(history_path, flat, threshold):
-    """Compare with the previous run of the same scenario and parameters.
-    Returns (report lines, regressed metrics)."""
-    prev = None
+    """Compare with the recent runs (up to RECENT) of the same scenario and
+    parameters. Returns (report lines, regressed metrics).
+
+    A metric has regressed when it is worse than the worst of those runs by
+    more than the threshold. One run against the one before it gives false
+    alarms: a saturated scenario differs by a factor of two and more between
+    runs of the same build (one-way lag p99 at maximum rate: 0.3 - 1.9 s)."""
+    recent = []
     profile = {k: str(flat.get(k, "")) for k in PROFILE_KEYS}
     if os.path.exists(history_path):
         with open(history_path) as f:
             for row in csv.DictReader(f):
                 if all(str(row.get(k) or "") == v for k, v in profile.items()):
-                    prev = row
-    if prev is None:
+                    recent.append(row)
+    recent = recent[-RECENT:]
+    if not recent:
         return [], []
-    lines, regs = [f"    vs {prev.get('timestamp')} ({prev.get('label')}):"], []
+    last = recent[-1]
+    lines = [f"    vs the last {len(recent)} run(s) of this scenario, latest "
+             f"{last.get('timestamp')} ({last.get('label')}) - median [best .. worst] -> now:"]
+    regs = []
     for m in HEADLINE:
-        if m not in flat or flat[m] in (None, "") or prev.get(m) in (None, ""):
+        if m not in flat or flat[m] in (None, ""):
             continue
-        a, b = float(prev[m]), float(flat[m])
-        if a == 0:
+        seen = sorted(float(r[m]) for r in recent if r.get(m) not in (None, ""))
+        if not seen:
             continue
-        delta = (b - a) / a
-        worse = delta > threshold if m in LOWER_IS_BETTER else delta < -threshold
+        lower = m in LOWER_IS_BETTER
+        best, worst = (seen[0], seen[-1]) if lower else (seen[-1], seen[0])
+        median, now = seen[len(seen) // 2], float(flat[m])
+        if worst == 0:
+            worse = False
+        else:
+            delta = (now - worst) / worst
+            worse = delta > threshold if lower else delta < -threshold
         # changes under 50 ms (lags) / 3 s (times) are measurement noise
-        noise = (m.endswith("_ms") and abs(b - a) < 50) or \
-            (m.endswith("_s") and abs(b - a) < 3)
+        noise = (m.endswith("_ms") and abs(now - worst) < 50) or \
+            (m.endswith("_s") and abs(now - worst) < 3)
         regressed = worse and not noise
         tag = "  <-- REGRESSION" if regressed else ""
-        lines.append(f"    {m:28s} {a:>10.1f} -> {b:>10.1f} ({delta:+.0%}){tag}")
+        lines.append(f"    {m:28s} {median:>10.1f} [{best:.1f} .. {worst:.1f}] -> {now:>10.1f}{tag}")
         if regressed:
             regs.append(m)
     return lines, regs
@@ -635,7 +653,7 @@ def main():
                 md.append(f"| {k} | {v} |")
         if lines:
             md.append("")
-            md.append("vs previous run:")
+            md.append("vs recent runs:")
             md.append("```")
             md.extend(lines)
             md.append("```")
@@ -652,7 +670,7 @@ def main():
         log("FAILED: at least one scenario did not converge")
         return 1
     if all_regs:
-        log("REGRESSION vs previous run: " + ", ".join(all_regs))
+        log("REGRESSION vs recent runs: " + ", ".join(all_regs))
         return 3
     log("all scenarios converged")
     return 0

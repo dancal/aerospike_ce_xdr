@@ -37,12 +37,14 @@ def _wait_connected():
 
 def _ns_stat(client, name):
     """A namespace statistic, summed over the nodes."""
-    total = 0
+    total, seen = 0, False
     for _, (_err, resp) in client.info_all(f"namespace/{NS}").items():
         for kv in resp.strip().split(";"):
             k, _, v = kv.partition("=")
             if k == name:
                 total += int(v)
+                seen = True
+    assert seen, f"the servers have no namespace statistic {name!r}"
     return total
 
 

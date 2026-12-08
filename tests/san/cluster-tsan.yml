@@ -1,0 +1,35 @@
+# Compose override: the daemons of the cluster bed run the ThreadSanitizer build
+# (daemon/build-tsan - make SAN=tsan; verify.sh tsan does all of this):
+#
+#   docker compose -f docker-compose.cluster.yml -f tests/san/cluster-tsan.yml up -d
+#
+# A sanitizer report goes to the container log and makes the daemon exit
+# non-zero when it stops; restart is off so that a crash stays visible.
+# setarch -R: TSan needs address space randomization off (seccomp=unconfined lets it).
+x-san: &san
+  image: aerospike-ce-xdr-devbuild:latest
+  restart: "no"
+  entrypoint: ["setarch", "x86_64", "-R", "/san/aerospike-ce-xdr", "--config", "/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf"]
+  cap_add: [SYS_PTRACE]
+  security_opt: ["seccomp=unconfined"]
+  environment:
+    TSAN_OPTIONS: "halt_on_error=0:second_deadlock_stack=1:history_size=4"
+services:
+  daemon-dc1-n1:
+    <<: *san
+    volumes: ["./daemon/build-tsan:/san:ro"]
+  daemon-dc1-n2:
+    <<: *san
+    volumes: ["./daemon/build-tsan:/san:ro"]
+  daemon-dc1-n3:
+    <<: *san
+    volumes: ["./daemon/build-tsan:/san:ro"]
+  daemon-dc2-n1:
+    <<: *san
+    volumes: ["./daemon/build-tsan:/san:ro"]
+  daemon-dc2-n2:
+    <<: *san
+    volumes: ["./daemon/build-tsan:/san:ro"]
+  daemon-dc2-n3:
+    <<: *san
+    volumes: ["./daemon/build-tsan:/san:ro"]

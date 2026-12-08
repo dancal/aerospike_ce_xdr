@@ -6,8 +6,9 @@ section of the released version into the GitHub Release notes.
 
 ## 8.1.2.5-3
 
-Hardening release: persistent storage, large records, clean shutdown, and the
-results of a full verification pass (sanitizers, fuzzing, memory).
+Hardening release: persistent storage, large records, clean shutdown, the
+results of a full verification pass (sanitizers, fuzzing, memory), and a test
+harness that verifies a change before it ships (`verify.sh`).
 
 ### Fixed
 
@@ -45,6 +46,14 @@ results of a full verification pass (sanitizers, fuzzing, memory).
   arena then kept megabytes of free memory (180 MB resident after a burst of
   700 KB records, never returned). The thresholds are fixed at start and
   `malloc_trim` runs once a minute (34 MB in the same test).
+- **Stock CE started on an XDR namespace's file and served older data.**
+  Stock CE cannot read records that carry XDR bin metadata or bin
+  cemeteries; it skipped them at start and came up with whatever older
+  copies were still in the file (deleted records included). A namespace with
+  `conflict-resolve-writes` now marks its device / file header, and stock CE
+  refuses to start on it ("device has 'single-bin' data ..."). Files written
+  by earlier builds are marked at the first start of this one. See
+  "Upgrading" for the way back to stock CE.
 - LST no longer follows the stamps of shipped records (a key written more
   than 1,000 times a second runs ahead of the clock) - it follows marks of
   (ring sequence, node time).
@@ -64,8 +73,38 @@ results of a full verification pass (sanitizers, fuzzing, memory).
 - Tests: large records in one burst, read-touch, heartbeats on every stream,
   oversized frame before HELLO, silent connection, clean stop, server cold
   start, a persistent node returning after deletes / with older copies
-  (67 tests; the single-node bed runs DC1 on a device file, the cluster bed
-  runs DC1 on memory + file).
+  (the single-node bed runs DC1 on a device file, the cluster bed runs DC1
+  on memory + file).
+- `./verify.sh [quick|standard|full|soak]` - one command that checks a
+  change before it ships, in stages that each start a fresh bed and keep
+  every log (`logs/verify/<time>/`): consistency of `VERSION`, changelog,
+  patch file, README and sample config; unit tests; the suites on both beds;
+  the suites with ASan / UBSan / LSan and TSan daemons; chaos; memory;
+  rolling upgrade; storage files across server kinds; performance against
+  the previous run; packages. `.github/workflows/ci.yml` runs `quick` on
+  every push and pull request (any level on demand).
+- Chaos test with an oracle (`tests/chaos.py`, `test_zzz_chaos.py`): writers
+  at both DCs while faults are injected at random - daemon pause / SIGKILL /
+  restart, link cut / delay / loss, node stop / kill and return, server cold
+  start. Afterwards every key written by one DC must hold exactly what the
+  acknowledged operations left, at both DCs; every key written by both must
+  be equal at both DCs and each bin must be the last thing one of them did
+  to it. Reproducible by seed (`CHAOS_SEED`).
+- Memory test (`test_zzz_memory.py`): daemon resident memory, descriptors,
+  threads and server heap stay flat over repeated cycles of reconnects,
+  writes, bin deletes, replaces, large records, deletes and tombstone
+  collection.
+- Rolling upgrade test (`tests/upgrade/upgrade.sh`): from the previous
+  release or any git ref to this tree, node by node under writes, with the
+  old release's own config files. Storage test (`tests/upgrade/storage.sh`):
+  adopting a stock CE data file, XDR off and on again, stock CE on an XDR
+  namespace's file, a file written by the previous release.
+- Daemon unit tests under ASan / UBSan (`make check`): transport, config
+  parser (every directive, bound and rule), codec fuzzer with a seed.
+- `aerospike-ce-xdr --check-config <file>` loads a config (key and
+  certificate files included), prints a one-line summary and exits 0, or
+  prints the error and exits 2. Use it before restarting a daemon.
+- A 6 + 6 node bed (`docker-compose.cluster6.yml`).
 
 ### Changed
 
@@ -73,15 +112,37 @@ results of a full verification pass (sanitizers, fuzzing, memory).
   (`[A-Za-z0-9_.-]`, 63 / 31 characters).
 - `batch-records` is an upper bound only - the server's response budget cuts
   batches of large records earlier.
+- `run_performance.sh` compares a run with the recent runs (up to 8) of the
+  same scenario and reports a regression when a metric is worse than the
+  worst of them by more than the threshold. Compared with the previous run
+  alone, lag percentiles of the saturated scenarios gave false alarms.
 
 ### Upgrading
 
-Install both packages on every node of both DCs. The peer protocol is
-unchanged (v3); links between 8.1.2.5-2 and 8.1.2.5-3 daemons were not
-tested, so upgrade both DCs in one maintenance window. With persistent
-storage, set `departed-safe-grace-ms` above the time a node restart takes
-(a CE restart is always a cold start): a record deleted while a node is away
-for longer comes back with that node (README, section 6).
+Install both packages on every node. Tested by `tests/upgrade/upgrade.sh`,
+node by node under writes at both DCs, with the old release's config files:
+
+- **From 8.1.2.5-2**: rolling. The peer protocol is the same (v3) and links
+  between 8.1.2.5-2 and 8.1.2.5-3 daemons replicate in both directions, so
+  one DC can be upgraded after the other with no maintenance window.
+- **From 8.1.2.5**: rolling within each DC, but that release speaks protocol
+  v2 and has no link security - a link between an upgraded and a not yet
+  upgraded DC does not replicate. Nothing is lost: both sides keep their
+  changes and catch up once both DCs run this release. Keep the time between
+  the two DCs short (the lag alerts fire meanwhile). STATS / PAUSE moved to
+  `admin-listen` (127.0.0.1:3101) in 8.1.2.5-2.
+
+With persistent storage, set `departed-safe-grace-ms` above the time a node
+restart takes (a CE restart is always a cold start): a record deleted while a
+node is away for longer comes back with that node (README, section 6).
+
+**Going back to stock CE.** Once a namespace has run with
+`conflict-resolve-writes`, stock CE refuses to start on its device / file
+(see "Fixed"). Either keep this server and turn `conflict-resolve-writes`
+off (the namespace then behaves like stock CE; tested), or move the data
+through a client: back it up with asbackup, empty the device / file, start
+stock CE and restore (this path was not tested here). Stock CE nodes cannot
+share a cluster with nodes that hold XDR records.
 
 ## 8.1.2.5-2
 
