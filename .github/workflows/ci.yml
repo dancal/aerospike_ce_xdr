@@ -41,6 +41,17 @@ jobs:
         env:
           LEVEL: ${{ inputs.level || 'quick' }}
         run: ./verify.sh $LEVEL
+      - name: summary
+        if: always()
+        run: |
+          # The stage table on the run page; the end of every failed stage's log as an annotation.
+          s=$(ls -d logs/verify/*/ 2>/dev/null | tail -1)
+          [ -n "$s" ] || exit 0
+          { echo '```'; cat "$s/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          grep -E '^[a-z0-9-]+ +FAIL' "$s/summary.txt" | while read -r stage _; do
+            msg=$(tail -n 30 "$s/$stage/stage.log" | cut -c1-300 | sed 's/%/%25/g' | awk 'BEGIN { ORS = "%0A" } { print }')
+            echo "::error title=verify.sh stage $stage failed::$msg"
+          done
       - name: logs
         if: always()
         uses: actions/upload-artifact@v4

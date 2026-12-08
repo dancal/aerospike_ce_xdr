@@ -88,6 +88,26 @@ note() { NOTES+=("$*"); }   # a line under the stage's result
 
 # -- helpers ---------------------------------------------------------------------
 
+# The server tree holds exactly pristine CE + patches/ce-xdr.patch: both are
+# written as git trees and compared. (Not `git diff HEAD | cmp`: that depends
+# on the index - a fresh checkout has the patch's new files untracked - and
+# on how long git abbreviates object names in that repository.)
+REGEN='git -C temps/aerospike-server add -A -N . && git -C temps/aerospike-server diff HEAD > patches/ce-xdr.patch'
+server_tree_is_patch() {
+  local src=temps/aerospike-server tmp want have
+  tmp=$(mktemp -d)
+  want=$(export GIT_INDEX_FILE="$tmp/want"; git -C $src read-tree HEAD &&
+         git -C $src apply --cached "$ROOT/patches/ce-xdr.patch" && git -C $src write-tree)
+  have=$(export GIT_INDEX_FILE="$tmp/have"; git -C $src read-tree HEAD &&
+         git -C $src add -A . && git -C $src write-tree)
+  rm -rf "$tmp"
+  [[ -n $want && $want == "$have" ]] && return 0
+  echo "the server tree is not pristine CE + patches/ce-xdr.patch:"
+  [[ -n $want && -n $have ]] && git -C $src diff --stat "$want" "$have" | tail -20
+  echo "regenerate the patch: $REGEN"
+  return 1
+}
+
 ensure_tools() {
   docker image inspect "$DEV" >/dev/null 2>&1 ||
     docker build -q -t "$DEV" -f docker/devbuild.Dockerfile docker >/dev/null
@@ -184,7 +204,7 @@ stage_static() {
       docker compose -f docker-compose.cluster.yml -f tests/san/cluster-$k.yml config -q || exit 1
     done'
   if [[ -d temps/aerospike-server/.git ]]; then
-    ck "patches/ce-xdr.patch is exactly the server tree's change" bash -c 'git -C temps/aerospike-server diff HEAD | cmp - patches/ce-xdr.patch'
+    ck "patches/ce-xdr.patch is exactly the server tree's change" server_tree_is_patch
   else
     echo "  skip  server tree not fetched yet (the build stage does it)"
   fi
@@ -247,10 +267,7 @@ stage_build() {
   echo "server image: $sv"
   [[ $dv == "aerospike-ce-xdr $RELEASE" ]] || { echo "the daemon image is not $RELEASE"; return 1; }
   [[ $sv == *"$SERVER_VERSION"* ]] || { echo "the server image is not CE $SERVER_VERSION"; return 1; }
-  if [[ -d temps/aerospike-server/.git ]]; then
-    git -C temps/aerospike-server diff HEAD | cmp -s - patches/ce-xdr.patch ||
-      { echo "the server was built from a tree that differs from patches/ce-xdr.patch - regenerate the patch (git -C temps/aerospike-server diff HEAD > patches/ce-xdr.patch)"; return 1; }
-  fi
+  server_tree_is_patch || return 1
 }
 
 suite() { # <bed> [override] -- pytest arguments
