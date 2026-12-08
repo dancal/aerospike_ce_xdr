@@ -19,7 +19,8 @@ import pytest
 NS = "test"
 DC1 = os.environ.get("DC1_HOST", "server-dc1")
 DC2 = os.environ.get("DC2_HOST", "server-dc2")
-DAEMON_PORT = 3100
+DAEMON_PORT = 3100  # peer port (TLS)
+ADMIN_PORT = int(os.environ.get("ADMIN_PORT", "3101"))
 PREFIX = os.environ.get("COMPOSE_PREFIX", "aerospike-ce-xdr")
 CLUSTER_NODES = int(os.environ.get("CLUSTER_NODES", "0"))
 
@@ -41,7 +42,7 @@ F_STATS, F_STATS_REPLY, F_PAUSE, F_PAUSE_ACK = 7, 8, 9, 10
 #
 
 def _admin(host, ftype, payload=b""):
-    with socket.create_connection((host, DAEMON_PORT), timeout=5) as s:
+    with socket.create_connection((host, ADMIN_PORT), timeout=5) as s:
         s.sendall(struct.pack("<IB", len(payload) + 1, ftype) + payload)
         hdr = _recv(s, 5)
         ln, rtype = struct.unpack("<IB", hdr)

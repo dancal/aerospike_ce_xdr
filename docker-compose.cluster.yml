@@ -74,6 +74,7 @@ services:
       server-dc1-n1: { condition: service_healthy }
     volumes:
       - ./config/cluster/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   daemon-dc1-n2:
     <<: *daemon
@@ -83,6 +84,7 @@ services:
       server-dc1-n2: { condition: service_healthy }
     volumes:
       - ./config/cluster/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   daemon-dc1-n3:
     <<: *daemon
@@ -92,6 +94,7 @@ services:
       server-dc1-n3: { condition: service_healthy }
     volumes:
       - ./config/cluster/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   daemon-dc2-n1:
     <<: *daemon
@@ -101,6 +104,7 @@ services:
       server-dc2-n1: { condition: service_healthy }
     volumes:
       - ./config/cluster/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   daemon-dc2-n2:
     <<: *daemon
@@ -110,6 +114,7 @@ services:
       server-dc2-n2: { condition: service_healthy }
     volumes:
       - ./config/cluster/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   daemon-dc2-n3:
     <<: *daemon
@@ -119,6 +124,7 @@ services:
       server-dc2-n3: { condition: service_healthy }
     volumes:
       - ./config/cluster/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   tests:
     image: aerospike-ce-xdr-tests:latest
@@ -134,6 +140,7 @@ services:
       PROMETHEUS_URL: http://prometheus:9090
     volumes:
       - ./tests:/tests
+      - ./config/tls:/tls:ro
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["pytest", "-v", "-p", "no:cacheprovider", "-m", "not slow"]
 

@@ -5,6 +5,8 @@ Scenarios
   oneway     max-rate writes on DC1 only        -> throughput, DC1->DC2 lag, drain
   bidir      max-rate writes on both DCs, shared keyspace (conflicts)
   wan        oneway with simulated WAN RTT (--wan-rtt-ms) between the DCs
+  ocean      both DCs at --ocean-rate over a trans-oceanic link: --ocean-rtt-ms
+             RTT, --ocean-loss-pct loss, --ocean-mbit cap (tc netem)
   partition  both DCs write at --partition-rate during a real blackhole of
              --partition-sec, then heal -> reconnect & catch-up time
   partition_heavy  same at max rate - overflows the 1M-entry change ring, so
@@ -42,7 +44,7 @@ from netfault import NetFault  # noqa: E402
 NS = "test"
 HOSTS = {"dc1": os.environ.get("DC1_HOST", "server-dc1"),
          "dc2": os.environ.get("DC2_HOST", "server-dc2")}
-DAEMON_PORT = 3100
+DAEMON_PORT = 3101  # admin-listen
 
 
 # ------------------------------------------------------------------------------
@@ -328,13 +330,14 @@ def lag_summary(lags):
             "mean_ms": round(statistics.mean(lags), 1) if lags else None}
 
 
-def scenario_load(name, args, writers, rtt_ms=0, rate_per_dc=0):
+def scenario_load(name, args, writers, rtt_ms=0, rate_per_dc=0, loss_pct=0.0,
+                  rate_mbit=0):
     nf = NetFault()
     run = uuid.uuid4().hex[:6]
     set_name, probe_set = f"perf_{name}_{run}", f"perfprobe_{name}_{run}"
     dirs = [("dc1", "dc2")] if writers == ["dc1"] else [("dc1", "dc2"), ("dc2", "dc1")]
     if rtt_ms:
-        nf.set_rtt(rtt_ms)
+        nf.set_rtt(rtt_ms, loss_pct, rate_mbit)
     before = {dc: daemon_stats(dc)["peers"][0] for dc in ("dc1", "dc2")}
     sampler = Sampler(name)
     sampler.start()
@@ -343,7 +346,9 @@ def scenario_load(name, args, writers, rtt_ms=0, rate_per_dc=0):
         time.sleep(1.0)
         log(f"{name}: load on {writers} for {args.duration}s, {args.workers} workers/DC, "
             + (f"{rate_per_dc}/s per DC" if rate_per_dc else "max rate")
-            + (f", WAN RTT {rtt_ms} ms" if rtt_ms else ""))
+            + (f", WAN RTT {rtt_ms} ms" if rtt_ms else "")
+            + (f", loss {loss_pct}%" if loss_pct else "")
+            + (f", {rate_mbit} Mbit/s" if rate_mbit else ""))
         procs, q = run_load(writers, set_name, args, args.duration, rate_per_dc)
         ops, errs = join_load(procs, q)
         t_end = time.time()
@@ -368,7 +373,16 @@ def scenario_load(name, args, writers, rtt_ms=0, rate_per_dc=0):
         "converged": ok, "records": n if ok else None,
         "peak_ship_rps": peak_ship_rate(rows),
         "ring_gaps": sum(after[dc]["ring_gaps"] - before[dc]["ring_gaps"] for dc in after),
+        "wan_loss_pct": loss_pct, "wan_rate_mbit": rate_mbit,
     }
+    # Bytes on the wire per shipped record (after varint packing, delta and
+    # compression) and the compression ratio, summed over both directions.
+    d = lambda f: sum(after[dc].get(f, 0) - before[dc].get(f, 0) for dc in after)  # noqa: E731
+    recs, wire, raw = d("records_shipped"), d("wire_bytes_out"), d("raw_bytes_out")
+    if recs and wire:
+        res["wire_bytes_per_record"] = round(wire / recs, 1)
+        res["compression_ratio"] = round(raw / wire, 2)
+        res["delta_record_pct"] = round(100.0 * d("delta_records") / recs, 1)
     for src, l in lags.items():
         res[f"lag_{src}_to_{'dc2' if src == 'dc1' else 'dc1'}"] = lag_summary(l)
     cleanup(set_name)
@@ -477,7 +491,7 @@ LOWER_IS_BETTER = {"lag_dc1_to_dc2.p50_ms", "lag_dc1_to_dc2.p99_ms",
 
 
 PROFILE_KEYS = ["scenario", "duration_s", "partition_s", "rate_per_dc",
-                "wan_rtt_ms", "workers_per_dc"]
+                "wan_rtt_ms", "wan_loss_pct", "wan_rate_mbit", "workers_per_dc"]
 
 
 def compare(history_path, flat, threshold):
@@ -541,6 +555,10 @@ def main():
     ap.add_argument("--keyspace", type=int, default=300000)
     ap.add_argument("--value-size", type=int, default=100)
     ap.add_argument("--wan-rtt-ms", type=int, default=50)
+    ap.add_argument("--ocean-rtt-ms", type=int, default=250)
+    ap.add_argument("--ocean-loss-pct", type=float, default=0.5)
+    ap.add_argument("--ocean-mbit", type=int, default=200, help="per direction")
+    ap.add_argument("--ocean-rate", type=int, default=5000, help="writes/s per DC")
     ap.add_argument("--steady-rate", type=int, default=20000, help="writes/s per DC")
     ap.add_argument("--partition-sec", type=int, default=75)
     ap.add_argument("--partition-rate", type=int, default=5000, help="writes/s per DC")
@@ -578,6 +596,14 @@ def main():
         elif name == "wan_steady":
             res, rows = scenario_load(name, args, ["dc1", "dc2"], rtt_ms=args.wan_rtt_ms,
                                       rate_per_dc=args.steady_rate)
+        elif name == "ocean":
+            # Trans-oceanic link: long RTT, packet loss, capped bandwidth;
+            # both DCs write at a steady rate.
+            res, rows = scenario_load(name, args, ["dc1", "dc2"],
+                                      rtt_ms=args.ocean_rtt_ms,
+                                      rate_per_dc=args.ocean_rate,
+                                      loss_pct=args.ocean_loss_pct,
+                                      rate_mbit=args.ocean_mbit)
         elif name == "partition":
             res, rows = scenario_partition(name, args, args.partition_rate)
         elif name == "partition_heavy":

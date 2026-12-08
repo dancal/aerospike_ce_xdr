@@ -21,6 +21,7 @@
 namespace cexdr {
 
 constexpr int MAX_APPLY_ATTEMPTS = 6;
+constexpr size_t ACKED_SLOTS = 1u << 18; // per peer, ~10 MB
 
 std::string
 b36(uint64_t v)
@@ -66,6 +67,15 @@ Daemon::Daemon(Config cfg) : cfg_(std::move(cfg))
 	for (auto& o : owned_) {
 		o = false;
 	}
+}
+
+bool
+Daemon::init(std::string& err)
+{
+	net_.buffer_bytes = cfg_.tcp_buffer_bytes;
+	net_.congestion = cfg_.tcp_congestion;
+
+	return tls_.init(cfg_, err);
 }
 
 PeerState*
@@ -140,9 +150,30 @@ Daemon::run()
 		LOG_I("peer %s at %s", p->cfg.name.c_str(), addrs.c_str());
 	}
 
-	apply_pool_.start(cfg_);
+	std::string link_mode = ! tls_.enabled() ?
+			"PLAINTEXT (set peer-key for WAN links)" :
+			std::string("TLS 1.3, ") + (cfg_.peer_keys.empty() ? "certificates" :
+					tls_.certs() ? "pre-shared keys + certificates" : "pre-shared keys");
+
+	LOG_I("peer link: %s, compression %s, %u stream(s) per peer, max %u batches in flight, delta %s, apply %s",
+			link_mode.c_str(),
+			cfg_.compression ? "zstd" : "off", cfg_.peer_streams,
+			cfg_.max_inflight_batches, cfg_.delta_ship ? "on" : "off",
+			cfg_.apply_direct ? "direct to masters" : "through the local node");
+
+	if (cfg_.apply_direct) {
+		router_.start(cfg_);
+	}
+
+	apply_pool_.start(cfg_, &router_, &rstats_);
 
 	std::thread receiver([this] { receiver_main(); });
+	std::thread admin;
+
+	if (! cfg_.admin_host.empty()) {
+		admin = std::thread([this] { admin_main(); });
+	}
+
 	std::thread publisher([this] { publisher_main(); });
 	std::thread metrics;
 
@@ -167,6 +198,12 @@ Daemon::run()
 	if (metrics.joinable()) {
 		metrics.join();
 	}
+
+	if (admin.joinable()) {
+		admin.join();
+	}
+
+	router_.stop();
 
 	LOG_I("aerospike-ce-xdr stopped");
 
@@ -596,21 +633,37 @@ Daemon::refresh_cluster(LocalClient& lc, uint64_t now_ms)
 // Shipper - one per peer.
 //
 
+// One stream: TCP connect, TLS handshake (server certificate must carry the
+// peer's tls-name), HELLO / HELLO_ACK, then compression if both ends agree.
 bool
-Daemon::peer_connect(PeerState* peer, size_t& addr_ix, int& fd,
-		uint64_t& remote_epoch)
+Daemon::open_stream(PeerState* peer, const PeerAddr& a, bool first,
+		std::unique_ptr<Conn>& out, uint64_t& remote_epoch)
 {
-	const PeerAddr& a = peer->cfg.addrs[addr_ix % peer->cfg.addrs.size()];
-
-	fd = tcp_connect(a.host, a.port, cfg_.connect_timeout_ms);
+	const char* name = peer->cfg.name.c_str();
+	int fd = tcp_connect(a.host, a.port, cfg_.connect_timeout_ms);
 
 	if (fd < 0) {
-		addr_ix++; // next remote daemon
 		return false;
 	}
 
-	set_timeouts(fd, cfg_.peer_timeout_ms);
 	set_keepalive(fd);
+	tune_socket(fd, net_);
+
+	auto c = std::make_unique<Conn>(fd);
+
+	c->set_timeout_ms(cfg_.peer_timeout_ms);
+	c->stats = &peer->bytes;
+
+	if (tls_.enabled()) {
+		std::string err;
+
+		if (! c->tls_connect(tls_.client(), tls_.psk_for(peer->cfg.name),
+				cfg_.tls_name_for(peer->cfg.name), err)) {
+			LOG_E("[%s] TLS to %s:%d failed - %s", name, a.host.c_str(), a.port,
+					err.c_str());
+			return false;
+		}
+	}
 
 	Writer w;
 
@@ -619,14 +672,18 @@ Daemon::peer_connect(PeerState* peer, size_t& addr_ix, int& fd,
 	w.str16(cfg_.dc_name);
 	w.str16(cfg_.ns);
 	w.u64le(node_id_.load());
+	w.u8(cfg_.compression ? FEAT_ZSTD : 0);
 
 	uint8_t type = 0;
 	std::string resp;
 
-	if (! send_frame(fd, F_HELLO, w.b) || ! recv_frame(fd, type, resp) ||
+	if (! c->send_frame(F_HELLO, w.b) || ! c->recv_frame(type, resp) ||
 			type != F_HELLO_ACK) {
-		close_fd(fd);
-		addr_ix++;
+		if (first) {
+			LOG_W("[%s] no hello-ack from %s:%d (peer down, refused us, or runs an older protocol)",
+					name, a.host.c_str(), a.port);
+		}
+
 		return false;
 	}
 
@@ -637,20 +694,74 @@ Daemon::peer_connect(PeerState* peer, size_t& addr_ix, int& fd,
 	remote_epoch = r.u64le();
 
 	uint64_t remote_node = r.u64le();
+	uint8_t feat = r.u8();
 
 	if (! r.ok() || remote_src == 0 || remote_src == local_src_.load()) {
-		LOG_E("[%s] bad hello-ack from %s:%d (remote src-id %u, local %u)",
-				peer->cfg.name.c_str(), a.host.c_str(), a.port, remote_src,
-				local_src_.load());
-		close_fd(fd);
-		addr_ix++;
+		LOG_E("[%s] bad hello-ack from %s:%d (remote src-id %u, local %u)", name,
+				a.host.c_str(), a.port, remote_src, local_src_.load());
 		return false;
 	}
 
-	LOG_I("[%s] connected to %s:%d - remote dc %s node %lx src-id %u cluster-epoch %lx",
-			peer->cfg.name.c_str(), a.host.c_str(), a.port, remote_dc.c_str(),
-			remote_node, remote_src, remote_epoch);
+	if (remote_dc != peer->cfg.name) {
+		LOG_E("[%s] %s:%d is dc %s - wrong peer address", name, a.host.c_str(),
+				a.port, remote_dc.c_str());
+		return false;
+	}
 
+	if ((feat & FEAT_ZSTD) != 0 && cfg_.compression &&
+			! c->enable_zstd(cfg_.compression_level)) {
+		return false;
+	}
+
+	if (first) {
+		LOG_I("[%s] connected to %s:%d - remote dc %s node %lx src-id %u cluster-epoch %lx%s%s%s%s",
+				name, a.host.c_str(), a.port, remote_dc.c_str(), remote_node,
+				remote_src, remote_epoch, c->tls() ? " " : "",
+				c->tls() ? c->tls_version().c_str() : "",
+				! c->tls() ? "" : tls_.psk_for(peer->cfg.name) != nullptr ? " psk" : " cert",
+				c->zstd() ? " zstd" : "");
+	}
+
+	out = std::move(c);
+
+	return true;
+}
+
+bool
+Daemon::peer_connect(PeerState* peer, size_t& addr_ix, Link& link,
+		uint64_t& remote_epoch)
+{
+	const PeerAddr& a = peer->cfg.addrs[addr_ix % peer->cfg.addrs.size()];
+
+	link.close();
+
+	// Every stream goes to the same remote daemon.
+	for (uint32_t i = 0; i < cfg_.peer_streams; i++) {
+		std::unique_ptr<Conn> c;
+		uint64_t re = 0;
+
+		if (! open_stream(peer, a, i == 0, c, re)) {
+			if (i == 0) {
+				link.close();
+				addr_ix++; // next remote daemon
+				return false;
+			}
+
+			LOG_W("[%s] stream %u to %s:%d failed - running with %u", peer->cfg.name.c_str(),
+					i, a.host.c_str(), a.port, i);
+			break;
+		}
+
+		if (i == 0) {
+			remote_epoch = re;
+			peer->link_tls = c->tls();
+			peer->link_zstd = c->zstd();
+		}
+
+		link.s.push_back(std::move(c));
+	}
+
+	peer->streams = (uint32_t)link.s.size();
 	peer->connected = true;
 	peer->n_connects++;
 
@@ -684,7 +795,7 @@ Daemon::handle_remote_epoch(PeerState* peer, uint64_t epoch, bool& need_recovery
 }
 
 bool
-Daemon::heartbeat(PeerState* peer, int fd, uint64_t& remote_epoch)
+Daemon::heartbeat(PeerState* peer, Link& link, uint64_t& remote_epoch)
 {
 	Writer w;
 
@@ -694,7 +805,8 @@ Daemon::heartbeat(PeerState* peer, int fd, uint64_t& remote_epoch)
 	uint8_t type = 0;
 	std::string resp;
 
-	if (! send_frame(fd, F_HEARTBEAT, w.b) || ! recv_frame(fd, type, resp) ||
+	// Only with no batch in flight - the control stream's next frame is ours.
+	if (! link.ctl().send_frame(F_HEARTBEAT, w.b) || ! link.ctl().recv_frame(type, resp) ||
 			type != F_HB_ACK) {
 		return false;
 	}
@@ -707,7 +819,7 @@ Daemon::heartbeat(PeerState* peer, int fd, uint64_t& remote_epoch)
 }
 
 bool
-Daemon::send_batch(PeerState* peer, int fd, const std::vector<RecMeta>& recs,
+Daemon::send_batch(PeerState* peer, Link& link, const std::vector<RecMeta>& recs,
 		std::deque<Inflight>& inflight)
 {
 	uint64_t id;
@@ -720,63 +832,100 @@ Daemon::send_batch(PeerState* peer, int fd, const std::vector<RecMeta>& recs,
 	Writer w;
 	uint64_t n_bins = 0;
 
-	w.u64le(id);
-	w.u32le((uint32_t)recs.size());
+	encode_batch(w, id, recs);
+
+	Inflight f{ id, 0, recs.size(), 0, acked_gen(peer), {} };
+
+	f.upto.reserve(recs.size());
 
 	for (const auto& r : recs) {
-		encode_record(w, r);
 		n_bins += r.bins.size();
+
+		if (r.upto != 0) {
+			f.upto.emplace_back(r.digest, r.upto);
+		}
 	}
 
-	if (! send_frame(fd, F_BATCH, w.b)) {
-		LOG_W("[%s] batch %lu - send failed", peer->cfg.name.c_str(), id);
+	f.n_bins = n_bins;
+
+	size_t ix = link.rr++ % link.s.size();
+
+	f.stream = ix;
+
+	if (! link.s[ix]->send_frame(F_BATCH, w.b)) {
+		LOG_W("[%s] batch %lu - send failed (stream %zu)", peer->cfg.name.c_str(), id, ix);
 		return false;
 	}
 
-	inflight.push_back({ id, recs.size(), n_bins });
+	inflight.push_back(std::move(f));
 
 	return true;
 }
 
 bool
-Daemon::wait_ack(PeerState* peer, int fd, std::deque<Inflight>& inflight)
+Daemon::wait_ack(PeerState* peer, Link& link, std::deque<Inflight>& inflight,
+		std::vector<Digest>& need_full)
 {
-	Inflight b = inflight.front();
+	Inflight b = std::move(inflight.front());
 
 	inflight.pop_front();
 
 	uint8_t type = 0;
 	std::string resp;
 
-	if (! recv_frame(fd, type, resp) || type != F_BATCH_ACK) {
+	if (! link.s[b.stream]->recv_frame(type, resp) || type != F_BATCH_ACK) {
 		LOG_W("[%s] batch %lu - no ack (transport failure)", peer->cfg.name.c_str(),
 				b.id);
 		return false;
 	}
 
 	Reader r(resp);
-	uint64_t ack_id = r.u64le();
-	uint32_t applied = r.u32le();
-	uint32_t lost = r.u32le();
-	uint32_t skipped = r.u32le();
-	uint32_t failed = r.u32le();
+	BatchAck ack;
 
-	if (! r.ok() || ack_id != b.id) {
+	if (! decode_ack(r, ack) || ack.id != b.id) {
 		LOG_W("[%s] batch %lu - bad ack", peer->cfg.name.c_str(), b.id);
 		return false;
 	}
 
-	LOG_D("[%s] batch %lu - %zu records: applied %u lost %u skipped %u failed %u",
-			peer->cfg.name.c_str(), b.id, b.n_recs, applied, lost, skipped, failed);
+	LOG_D("[%s] batch %lu - %zu records: applied %u lost %u skipped %u failed %u need-full %zu",
+			peer->cfg.name.c_str(), b.id, b.n_recs, ack.applied, ack.lost, ack.skipped,
+			ack.failed, ack.need_full.size());
 
-	if (skipped != 0) {
-		peer->n_skipped_remote += skipped;
+	if (ack.skipped != 0) {
+		peer->n_skipped_remote += ack.skipped;
 	}
 
-	if (failed != 0) {
+	if (ack.failed != 0) {
 		LOG_W("[%s] batch %lu - %u records failed transiently at peer - will retry",
-				peer->cfg.name.c_str(), b.id, failed);
+				peer->cfg.name.c_str(), b.id, ack.failed);
 		return false;
+	}
+
+	need_full.insert(need_full.end(), ack.need_full.begin(), ack.need_full.end());
+
+	// The peer now holds these states (but not those it asked for in full).
+	if (! b.upto.empty() && b.gen == acked_gen(peer)) {
+		std::unordered_set<Digest, DigestHash> nf(ack.need_full.begin(),
+				ack.need_full.end());
+
+		if (peer->acked.empty()) {
+			peer->acked.resize(ACKED_SLOTS);
+		}
+
+		for (const auto& u : b.upto) {
+			if (nf.count(u.first) != 0) {
+				continue;
+			}
+
+			auto& sl = peer->acked[DigestHash()(u.first) % ACKED_SLOTS];
+
+			if (sl.gen == b.gen && sl.d == u.first) {
+				sl.upto = std::max(sl.upto, u.second);
+			}
+			else {
+				sl = { u.first, u.second, b.gen };
+			}
+		}
 	}
 
 	peer->n_batches++;
@@ -786,17 +935,48 @@ Daemon::wait_ack(PeerState* peer, int fd, std::deque<Inflight>& inflight)
 	return true;
 }
 
+uint64_t
+Daemon::acked_gen(PeerState* peer) const
+{
+	return (peer->acked_gen << 32) ^ n_cluster_changes_.load();
+}
+
+// Bins this DC stamped at or after this are possibly not at the peer yet:
+// the cluster's floor (every node shipped everything below it), or this
+// node's own LST while the floor is unknown.
+uint64_t
+Daemon::delta_since(PeerState* peer) const
+{
+	if (! cfg_.delta_ship || peer->resync_all.load()) {
+		return 0;
+	}
+
+	uint64_t lst = peer->eff_lst();
+	uint64_t cl = peer->cluster_lst.load();
+
+	return cl != 0 && cl < lst ? cl : lst;
+}
+
 // Ships the records of the given digests. Batches are pipelined (up to
-// max-inflight-batches unacknowledged) to hide WAN round trips; returns only
-// once every batch is acknowledged, so callers may then advance the LST.
-// Digests with no local record are appended to 'missing' (if given).
+// max-inflight-batches unacknowledged, round-robin over the link's streams)
+// to hide WAN round trips; returns only once every batch is acknowledged, so
+// callers may then advance the LST. Digests with no local record are
+// appended to 'missing' (if given).
+//
+// Delta (since != 0): a live record goes with only the bins this DC stamped
+// at or after 'since' - the peer has the rest (LST). If the peer has no such
+// record (expired / evicted / lost there) it answers need-full and the record
+// is shipped again in full before this returns.
 bool
-Daemon::ship_digests(PeerState* peer, int fd, LocalClient& lc,
-		const std::vector<Digest>& digests, bool all_bins,
+Daemon::ship_digests(PeerState* peer, Link& link, LocalClient& lc,
+		const std::vector<Digest>& digests, bool all_bins, uint64_t since,
 		std::vector<Digest>* missing)
 {
 	std::deque<Inflight> inflight;
+	std::vector<Digest> need_full;
 	uint8_t local_src = local_src_.load();
+	bool delta_ok = cfg_.delta_ship && ! all_bins && since != 0;
+	uint64_t gen = acked_gen(peer);
 
 	for (size_t i = 0; i < digests.size(); i += cfg_.batch_records) {
 		size_t end = std::min(digests.size(), i + cfg_.batch_records);
@@ -822,25 +1002,70 @@ Daemon::ship_digests(PeerState* peer, int fd, LocalClient& lc,
 				continue;
 			}
 
-			// By default ship the full record state - every bin with its own
-			// stamp, whatever its origin. Bins the peer already has lose there
-			// (equal stamp), but bins it lost meanwhile (e.g. the record
-			// expired there during an outage) come back, and a TTL-only change
-			// (touch) still carries its void-time. ship-local-bins-only trades
-			// that for bandwidth (only bins this DC originated).
-			std::vector<BinMeta> local;
+			size_t n_all = m.bins.size();
+			std::vector<BinMeta> keep;
 
-			for (auto& b : m.bins) {
-				if (all_bins || ! cfg_.ship_local_bins_only || b.src == local_src) {
-					local.push_back(std::move(b));
+			m.upto = 0;
+
+			for (const auto& b : m.bins) {
+				m.upto = std::max(m.upto, b.lut);
+			}
+
+			if (delta_ok && ! m.cemetery()) {
+				uint64_t floor = since;
+
+				if (! peer->acked.empty()) {
+					const auto& sl = peer->acked[DigestHash()(m.digest) % ACKED_SLOTS];
+
+					if (sl.gen == gen && sl.d == m.digest && sl.upto >= floor) {
+						floor = sl.upto + 1; // the peer acked everything up to there
+					}
+				}
+
+				size_t top = 0;
+
+				for (size_t k = 0; k < m.bins.size(); k++) {
+					if (m.bins[k].lut > m.bins[top].lut) {
+						top = k;
+					}
+				}
+
+				for (size_t k = 0; k < m.bins.size(); k++) {
+					const BinMeta& b = m.bins[k];
+
+					if (b.src == local_src && b.lut >= floor) {
+						keep.push_back(b);
+					}
+				}
+
+				// Nothing stamped since (e.g. a touch): the newest bin still
+				// carries the record's void-time.
+				if (keep.empty() && ! m.bins.empty()) {
+					keep.push_back(m.bins[top]);
+				}
+
+				m.delta = keep.size() < n_all;
+			}
+			else {
+				// Full state - every bin with its own stamp, whatever its
+				// origin (bins the peer has lose there on equal stamps).
+				// ship-local-bins-only trades that for bandwidth.
+				for (auto& b : m.bins) {
+					if (all_bins || ! cfg_.ship_local_bins_only || b.src == local_src) {
+						keep.push_back(std::move(b));
+					}
 				}
 			}
 
-			if (local.empty()) {
+			if (keep.empty()) {
 				continue;
 			}
 
-			m.bins = std::move(local);
+			if (m.delta) {
+				peer->n_delta_records++;
+			}
+
+			m.bins = std::move(keep);
 			out.push_back(std::move(m));
 		}
 
@@ -849,20 +1074,29 @@ Daemon::ship_digests(PeerState* peer, int fd, LocalClient& lc,
 		}
 
 		while (inflight.size() >= cfg_.max_inflight_batches) {
-			if (! wait_ack(peer, fd, inflight)) {
+			if (! wait_ack(peer, link, inflight, need_full)) {
 				return false;
 			}
 		}
 
-		if (! send_batch(peer, fd, out, inflight)) {
+		if (! send_batch(peer, link, out, inflight)) {
 			return false;
 		}
 	}
 
 	while (! inflight.empty()) {
-		if (! wait_ack(peer, fd, inflight)) {
+		if (! wait_ack(peer, link, inflight, need_full)) {
 			return false;
 		}
+	}
+
+	if (! need_full.empty()) {
+		peer->n_need_full += need_full.size();
+		LOG_D("[%s] %zu delta records absent at peer - shipping them in full",
+				peer->cfg.name.c_str(), need_full.size());
+
+		// Full records are never refused - no further round.
+		return ship_digests(peer, link, lc, need_full, all_bins, 0, nullptr);
 	}
 
 	return true;
@@ -871,7 +1105,7 @@ Daemon::ship_digests(PeerState* peer, int fd, LocalClient& lc,
 // Scans the partitions this node masters (all, or the given subset) for
 // records changed after 'since' and ships them.
 bool
-Daemon::scan_ship(PeerState* peer, int fd, LocalClient& lc,
+Daemon::scan_ship(PeerState* peer, Link& link, LocalClient& lc,
 		const std::vector<bool>* pids, uint64_t since, bool all_bins,
 		uint64_t& n_digests, bool& need_recovery)
 {
@@ -915,7 +1149,7 @@ Daemon::scan_ship(PeerState* peer, int fd, LocalClient& lc,
 
 		n_digests += digests.size();
 
-		if (! ship_digests(peer, fd, lc, digests, all_bins, nullptr)) {
+		if (! ship_digests(peer, link, lc, digests, all_bins, since, nullptr)) {
 			return false;
 		}
 
@@ -943,7 +1177,8 @@ Daemon::scan_ship(PeerState* peer, int fd, LocalClient& lc,
 					after = mp.digests.back();
 					n_digests += mp.digests.size();
 
-					if (! ship_digests(peer, fd, lc, mp.digests, all_bins, nullptr)) {
+					if (! ship_digests(peer, link, lc, mp.digests, all_bins, since,
+							nullptr)) {
 						return false;
 					}
 				}
@@ -955,7 +1190,7 @@ Daemon::scan_ship(PeerState* peer, int fd, LocalClient& lc,
 		if (mono_ms() - last_hb >= cfg_.heartbeat_ms) {
 			uint64_t re = 0;
 
-			if (! heartbeat(peer, fd, re)) {
+			if (! heartbeat(peer, link, re)) {
 				return false;
 			}
 
@@ -976,7 +1211,7 @@ Daemon::scan_ship(PeerState* peer, int fd, LocalClient& lc,
 }
 
 bool
-Daemon::recover(PeerState* peer, int fd, LocalClient& lc, uint64_t& seq,
+Daemon::recover(PeerState* peer, Link& link, LocalClient& lc, uint64_t& seq,
 		uint64_t& epoch, bool& need_recovery)
 {
 	Status st;
@@ -998,7 +1233,7 @@ Daemon::recover(PeerState* peer, int fd, LocalClient& lc, uint64_t& seq,
 
 	bool restart = false;
 
-	if (! scan_ship(peer, fd, lc, nullptr, since, all_bins, n_digests, restart)) {
+	if (! scan_ship(peer, link, lc, nullptr, since, all_bins, n_digests, restart)) {
 		peer->recovering = false;
 		return false;
 	}
@@ -1039,7 +1274,7 @@ Daemon::recover(PeerState* peer, int fd, LocalClient& lc, uint64_t& seq,
 // Ships partitions this node took over from the point every node had reached,
 // then releases the LST hold.
 bool
-Daemon::recover_gain(PeerState* peer, int fd, LocalClient& lc,
+Daemon::recover_gain(PeerState* peer, Link& link, LocalClient& lc,
 		bool& need_recovery)
 {
 	GainWork gw;
@@ -1063,7 +1298,7 @@ Daemon::recover_gain(PeerState* peer, int fd, LocalClient& lc,
 
 	peer->recovering = true;
 
-	bool ok = scan_ship(peer, fd, lc, &gw.pids, gw.since,
+	bool ok = scan_ship(peer, link, lc, &gw.pids, gw.since,
 			peer->resync_all.load(), n_digests, restart);
 
 	peer->recovering = false;
@@ -1117,7 +1352,7 @@ Daemon::shipper_main(PeerState* peer)
 	const char* name = peer->cfg.name.c_str();
 	LocalClient lc(cfg_.as_host, cfg_.as_port, cfg_.ns);
 
-	int fd = -1;
+	Link link;
 	bool need_recovery = true; // always catch up from the checkpoint first
 	uint64_t seq = 0;
 	uint64_t epoch = 0;
@@ -1129,12 +1364,13 @@ Daemon::shipper_main(PeerState* peer)
 	size_t addr_ix = (size_t)(node_id_.load() % peer->cfg.addrs.size());
 
 	auto drop = [&](const char* why) {
-		if (fd >= 0) {
+		if (link.up()) {
 			LOG_W("[%s] dropping connection - %s", name, why);
 		}
 
-		close_fd(fd);
+		link.close();
 		peer->connected = false;
+		peer->streams = 0;
 	};
 
 	while (! g_stop.load()) {
@@ -1144,10 +1380,10 @@ Daemon::shipper_main(PeerState* peer)
 			continue;
 		}
 
-		if (fd < 0) {
+		if (! link.up()) {
 			uint64_t re = 0;
 
-			if (! peer_connect(peer, addr_ix, fd, re)) {
+			if (! peer_connect(peer, addr_ix, link, re)) {
 				sleep_ms(backoff);
 				backoff = std::min<uint64_t>(backoff * 2, cfg_.reconnect_max_backoff_ms);
 				continue;
@@ -1158,7 +1394,7 @@ Daemon::shipper_main(PeerState* peer)
 		}
 
 		if (need_recovery) {
-			if (! recover(peer, fd, lc, seq, epoch, need_recovery)) {
+			if (! recover(peer, link, lc, seq, epoch, need_recovery)) {
 				peer->n_ship_errors++;
 				drop("recovery failed");
 				sleep_ms(1000);
@@ -1168,7 +1404,7 @@ Daemon::shipper_main(PeerState* peer)
 		}
 
 		if (peer->gain_pending.load() != 0) {
-			if (! recover_gain(peer, fd, lc, need_recovery)) {
+			if (! recover_gain(peer, link, lc, need_recovery)) {
 				peer->n_ship_errors++;
 				drop("handoff recovery failed");
 				sleep_ms(1000);
@@ -1261,7 +1497,8 @@ Daemon::shipper_main(PeerState* peer)
 
 			std::vector<Digest> missing;
 
-			if (! ship_digests(peer, fd, lc, digests, false, &missing)) {
+			if (! ship_digests(peer, link, lc, digests, false, delta_since(peer),
+					&missing)) {
 				peer->n_ship_errors++;
 				drop("ship failed");
 				sleep_ms(500);
@@ -1308,7 +1545,7 @@ Daemon::shipper_main(PeerState* peer)
 		if (now - last_hb >= cfg_.heartbeat_ms) {
 			uint64_t re = 0;
 
-			if (! heartbeat(peer, fd, re)) {
+			if (! heartbeat(peer, link, re)) {
 				peer->n_ship_errors++;
 				drop("heartbeat failed");
 				continue;
@@ -1323,8 +1560,9 @@ Daemon::shipper_main(PeerState* peer)
 		}
 	}
 
-	close_fd(fd);
+	link.close();
 	peer->connected = false;
+	peer->streams = 0;
 }
 
 //==============================================================================
@@ -1370,6 +1608,20 @@ Daemon::receiver_main()
 		getnameinfo((struct sockaddr*)&sa, sl, host, sizeof(host), nullptr, 0,
 				NI_NUMERICHOST);
 
+		if (! cfg_.allowed((struct sockaddr*)&sa)) {
+			static uint64_t last_warn = 0;
+
+			rstats_.n_rejected_addr++;
+
+			if (mono_ms() - last_warn > 10000) {
+				LOG_W("rejecting connection from %s - not in peer-allow", host);
+				last_warn = mono_ms();
+			}
+
+			close_fd(fd);
+			continue;
+		}
+
 		rstats_.n_connections++;
 
 		std::string from(host);
@@ -1385,13 +1637,27 @@ Daemon::receiver_main()
 // application irrelevant); each connection acknowledges them in order.
 //
 
+// A worker's connections: the local node, plus one per master node it
+// applied on directly (by router node index).
+struct ApplyPool::Worker {
+	std::unique_ptr<LocalClient> local;
+	std::vector<std::unique_ptr<LocalClient>> direct;
+	std::vector<uint64_t> retry_at; // mono ms - direct node unreachable until
+};
+
 void
-ApplyPool::start(const Config& cfg)
+ApplyPool::start(const Config& cfg, const Router* router, ReceiverStats* stats)
 {
+	cfg_ = &cfg;
+	router_ = router;
+	stats_ = stats;
+
 	for (uint32_t i = 0; i < cfg.apply_threads; i++) {
 		threads_.emplace_back([this, &cfg] {
-			LocalClient lc(cfg.as_host, cfg.as_port, cfg.ns);
-			worker(lc);
+			Worker w;
+
+			w.local.reset(new LocalClient(cfg.as_host, cfg.as_port, cfg.ns));
+			worker(w);
 		});
 	}
 }
@@ -1420,7 +1686,7 @@ ApplyPool::queued()
 }
 
 void
-ApplyPool::worker(LocalClient& lc)
+ApplyPool::worker(Worker& w)
 {
 	constexpr size_t CHUNK = 16;
 
@@ -1453,7 +1719,7 @@ ApplyPool::worker(LocalClient& lc)
 		size_t to = std::min(job->recs.size(), from + CHUNK);
 
 		for (size_t i = from; i < to; i++) {
-			apply_one(lc, *job, job->recs[i]);
+			apply_one(w, *job, job->recs[i]);
 		}
 
 		if (job->done.fetch_add(to - from) + (to - from) == job->recs.size()) {
@@ -1463,14 +1729,56 @@ ApplyPool::worker(LocalClient& lc)
 }
 
 void
-ApplyPool::apply_one(LocalClient& lc, ApplyJob& job, const RecMeta& rec)
+ApplyPool::apply_one(Worker& w, ApplyJob& job, const RecMeta& rec)
 {
 	int rc = ERR_NET;
 
 	for (int attempt = 0; attempt < MAX_APPLY_ATTEMPTS; attempt++) {
-		rc = lc.xdr_write(rec);
+		// The partition's master if known (saves the proxy hop through the
+		// local node), else - or if it is unreachable - the local node.
+		LocalClient* lc = w.local.get();
+		int ix = cfg_->apply_direct && router_ != nullptr ?
+				router_->owner(partition_id(rec.digest)) : -1;
 
-		if (rc == AS_OK || rc == AS_ERR_LOST_CONFLICT || is_permanent_error(rc)) {
+		if (ix >= 0) {
+			if ((size_t)ix >= w.direct.size()) {
+				w.direct.resize((size_t)ix + 1);
+				w.retry_at.resize((size_t)ix + 1, 0);
+			}
+
+			Router::Endpoint ep;
+			auto& d = w.direct[(size_t)ix];
+
+			if (mono_ms() < w.retry_at[(size_t)ix] || ! router_->endpoint(ix, ep)) {
+				ix = -1;
+			}
+			else {
+				if (! d || d->host() != ep.host || d->port() != ep.port) {
+					d.reset(new LocalClient(ep.host, ep.port, cfg_->ns, 5000));
+				}
+
+				lc = d.get();
+			}
+		}
+
+		rc = lc->xdr_write(rec);
+
+		if (ix >= 0) {
+			if (rc == ERR_NET) {
+				// Master unreachable from here - local node (proxies) for a while.
+				w.retry_at[(size_t)ix] = mono_ms() + 5000;
+				stats_->n_direct_fallback++;
+				rc = w.local->xdr_write(rec);
+				ix = -1;
+			}
+		}
+
+		if (rc != ERR_NET) {
+			(ix >= 0 ? stats_->n_direct : stats_->n_local)++;
+		}
+
+		if (rc == AS_OK || rc == AS_ERR_LOST_CONFLICT || is_permanent_error(rc) ||
+				(rc == AS_ERR_NOT_FOUND && rec.delta)) {
 			break;
 		}
 
@@ -1483,6 +1791,11 @@ ApplyPool::apply_one(LocalClient& lc, ApplyJob& job, const RecMeta& rec)
 	}
 	else if (rc == AS_ERR_LOST_CONFLICT) {
 		job.lost++; // local copy already newer for every shipped bin
+	}
+	else if (rc == AS_ERR_NOT_FOUND && rec.delta) {
+		// Delta for a record we don't have - the sender ships it in full.
+		std::lock_guard<std::mutex> g(job.nf_lock);
+		job.need_full.push_back(rec.digest);
 	}
 	else if (is_permanent_error(rc)) {
 		job.skipped++;
@@ -1525,6 +1838,7 @@ struct Reply {
 	std::shared_ptr<ApplyJob> job; // batch ack when set
 	uint8_t type = 0;
 	std::string payload;
+	bool zstd_after = false; // compress what follows this frame
 };
 
 struct ReplyQueue {
@@ -1540,12 +1854,38 @@ struct ReplyQueue {
 void
 Daemon::connection_main(int fd, std::string from)
 {
-	set_timeouts(fd, cfg_.peer_timeout_ms * 10);
 	set_keepalive(fd);
+	tune_socket(fd, net_);
+
+	auto conn = std::make_shared<Conn>(fd);
+
+	conn->set_timeout_ms(cfg_.peer_timeout_ms);
+	conn->stats = &rstats_.bytes;
+
+	if (tls_.enabled()) {
+		std::string err;
+
+		if (! conn->tls_accept(tls_.server(), err)) {
+			static uint64_t last_warn = 0;
+
+			rstats_.n_rejected_tls++;
+
+			if (mono_ms() - last_warn > 10000) {
+				LOG_W("rejecting connection from %s - TLS: %s", from.c_str(), err.c_str());
+				last_warn = mono_ms();
+			}
+
+			return;
+		}
+	}
+
+	// Idle links carry a heartbeat every heartbeat-ms.
+	conn->set_timeout_ms(cfg_.peer_timeout_ms * 10);
 
 	LocalClient lc(cfg_.as_host, cfg_.as_port, cfg_.ns);
 	PeerState* peer = nullptr;
 	bool hello = false;
+	uint8_t version = PEER_PROTO_VERSION;
 	std::string peer_name = from;
 	auto rq = std::make_shared<ReplyQueue>();
 
@@ -1555,7 +1895,7 @@ Daemon::connection_main(int fd, std::string from)
 		return lc.status(st) ? cluster_epoch_.load() : 0;
 	};
 
-	std::thread acker([this, fd, rq] {
+	std::thread acker([this, conn, rq, &version] {
 		while (true) {
 			Reply rep;
 
@@ -1583,20 +1923,25 @@ Daemon::connection_main(int fd, std::string from)
 				rstats_.n_lost += j.lost;
 				rstats_.n_skipped += j.skipped;
 				rstats_.n_failed += j.failed;
+				rstats_.n_need_full += j.need_full.size();
 
+				BatchAck a;
 				Writer w;
 
-				w.u64le(j.id);
-				w.u32le(j.applied);
-				w.u32le(j.lost);
-				w.u32le(j.skipped);
-				w.u32le(j.failed);
+				a.id = j.id;
+				a.applied = j.applied;
+				a.lost = j.lost;
+				a.skipped = j.skipped;
+				a.failed = j.failed;
+				a.need_full = std::move(j.need_full);
+				encode_ack(w, version, a);
 				rep.type = F_BATCH_ACK;
 				rep.payload = std::move(w.b);
 			}
 
-			if (! send_frame(fd, rep.type, rep.payload)) {
-				shutdown(fd, SHUT_RDWR); // unblocks the reader
+			if (! conn->send_frame(rep.type, rep.payload) ||
+					(rep.zstd_after && ! conn->enable_zstd_send(cfg_.compression_level))) {
+				conn->shutdown(); // unblocks the reader
 
 				{
 					std::lock_guard<std::mutex> g(rq->m);
@@ -1627,7 +1972,7 @@ Daemon::connection_main(int fd, std::string from)
 		uint8_t type = 0;
 		std::string payload;
 
-		if (! recv_frame(fd, type, payload)) {
+		if (! conn->recv_frame(type, payload)) {
 			break;
 		}
 
@@ -1637,18 +1982,55 @@ Daemon::connection_main(int fd, std::string from)
 
 		switch (type) {
 		case F_HELLO: {
-			uint8_t version = r.u8();
+			uint8_t v = r.u8();
 			uint8_t src = r.u8();
 			std::string dc = r.str16();
 			std::string ns = r.str16();
 			uint64_t remote_node = r.u64le();
+			uint8_t feat = v >= 3 ? r.u8() : 0;
 
-			if (! r.ok() || version != PEER_PROTO_VERSION || ns != cfg_.ns ||
-					src == 0 || src == local_src_.load()) {
+			if (hello || ! r.ok() || v < PEER_PROTO_MIN || v > PEER_PROTO_VERSION ||
+					ns != cfg_.ns || src == 0 || src == local_src_.load()) {
+				rstats_.n_rejected_hello++;
 				LOG_E("rejecting hello from %s (dc %s src-id %u ns %s version %u)",
-						from.c_str(), dc.c_str(), src, ns.c_str(), version);
+						from.c_str(), dc.c_str(), src, ns.c_str(), v);
 				ok = false;
 				break;
+			}
+
+			peer = peer_by_name(dc);
+
+			if (peer == nullptr) {
+				rstats_.n_rejected_hello++;
+				LOG_E("rejecting hello from %s - dc %s is not a configured peer",
+						from.c_str(), dc.c_str());
+				ok = false;
+				break;
+			}
+
+			// The link must be authenticated as the DC it claims to be: by
+			// that DC pair's key if it has one, else by its certificate.
+			if (conn->tls()) {
+				std::string psk_dc = conn->psk_dc();
+				bool auth_ok;
+
+				if (cfg_.keys_for(dc) != nullptr) {
+					auth_ok = psk_dc == dc;
+				}
+				else {
+					auth_ok = psk_dc.empty() && conn->peer_cert_matches(cfg_.tls_name_for(dc));
+				}
+
+				if (! auth_ok) {
+					rstats_.n_rejected_tls++;
+					LOG_E("rejecting hello from %s - link is not authenticated as dc %s (%s)",
+							from.c_str(), dc.c_str(),
+							! psk_dc.empty() ? ("key of dc " + psk_dc).c_str() :
+							cfg_.keys_for(dc) != nullptr ? "no peer-key" :
+							("certificate " + conn->peer_cert_subject()).c_str());
+					ok = false;
+					break;
+				}
 			}
 
 			uint64_t epoch = local_epoch();
@@ -1659,24 +2041,37 @@ Daemon::connection_main(int fd, std::string from)
 				break;
 			}
 
-			peer = peer_by_name(dc);
+			version = v;
 			peer_name = dc;
 			hello = true;
 
-			if (peer == nullptr) {
-				LOG_W("hello from unconfigured dc %s (%s) - accepting, safe-lut ignores it",
-						dc.c_str(), from.c_str());
-			}
+			bool zstd = (feat & FEAT_ZSTD) != 0 && cfg_.compression;
 
-			LOG_I("inbound connection from dc %s node %lx (%s) src-id %u", dc.c_str(),
-					remote_node, from.c_str(), src);
+			LOG_D("inbound connection from dc %s node %lx (%s) src-id %u v%u%s%s%s",
+					dc.c_str(), remote_node, from.c_str(), src, v,
+					conn->tls() ? " " : "", conn->tls() ? conn->tls_version().c_str() : "",
+					zstd ? " zstd" : "");
 
 			w.u8(local_src_.load());
 			w.str16(cfg_.dc_name);
 			w.u64le(epoch);
 			w.u64le(node_id_.load());
+			w.u8(zstd ? FEAT_ZSTD : 0); // ignored by v2 senders
+
+			// The sender compresses only after reading the ack.
+			if (zstd && ! conn->enable_zstd_recv()) {
+				ok = false;
+				break;
+			}
+
 			rstats_.n_active++;
-			ok = reply({ nullptr, F_HELLO_ACK, w.b });
+
+			Reply rep;
+
+			rep.type = F_HELLO_ACK;
+			rep.payload = std::move(w.b);
+			rep.zstd_after = zstd;
+			ok = reply(std::move(rep));
 			break;
 		}
 		case F_BATCH: {
@@ -1687,27 +2082,22 @@ Daemon::connection_main(int fd, std::string from)
 
 			auto job = std::make_shared<ApplyJob>();
 
-			job->id = r.u64le();
-
-			uint32_t n = r.u32le();
-
-			job->recs.resize(n);
-
-			for (uint32_t i = 0; i < n && r.ok(); i++) {
-				decode_record(r, job->recs[i]);
-			}
-
-			if (! r.ok()) {
+			if (! decode_batch(r, version, job->id, job->recs)) {
 				LOG_E("malformed batch from %s", peer_name.c_str());
 				ok = false;
 				break;
 			}
 
 			apply_pool_.submit(job);
-			ok = reply({ job, 0, "" });
+			ok = reply({ job, 0, "", false });
 			break;
 		}
 		case F_HEARTBEAT: {
+			if (! hello) {
+				ok = false;
+				break;
+			}
+
 			r.u64le(); // sending node's own lst (informational)
 
 			uint64_t cluster_lst = r.u64le();
@@ -1722,23 +2112,34 @@ Daemon::connection_main(int fd, std::string from)
 			}
 
 			w.u64le(local_epoch());
-			ok = reply({ nullptr, F_HB_ACK, w.b });
+			ok = reply({ nullptr, F_HB_ACK, w.b, false });
 			break;
 		}
 		case F_STATS:
-			w.str32(stats_json());
-			ok = reply({ nullptr, F_STATS_REPLY, w.b });
-			break;
-		case F_PAUSE: {
-			bool on = r.u8() != 0;
-
-			if (paused_.exchange(on) != on) {
-				LOG_W("shipping %s by admin request", on ? "PAUSED" : "RESUMED");
+		case F_PAUSE:
+			// Admin on the peer port only on plaintext links (compatibility);
+			// with TLS use admin-listen.
+			if (tls_.enabled() || hello) {
+				LOG_E("admin request on the peer port from %s refused (use admin-listen)",
+						from.c_str());
+				ok = false;
+				break;
 			}
 
-			ok = reply({ nullptr, F_PAUSE_ACK, "" });
+			if (type == F_STATS) {
+				w.str32(stats_json());
+				ok = reply({ nullptr, F_STATS_REPLY, w.b, false });
+			}
+			else {
+				bool on = r.u8() != 0;
+
+				if (paused_.exchange(on) != on) {
+					LOG_W("shipping %s by admin request", on ? "PAUSED" : "RESUMED");
+				}
+
+				ok = reply({ nullptr, F_PAUSE_ACK, "", false });
+			}
 			break;
-		}
 		default:
 			LOG_E("unknown frame type %u from %s", type, peer_name.c_str());
 			ok = false;
@@ -1760,10 +2161,91 @@ Daemon::connection_main(int fd, std::string from)
 
 	if (hello) {
 		rstats_.n_active--;
-		LOG_I("inbound connection from dc %s closed", peer_name.c_str());
+		LOG_D("inbound connection from dc %s closed", peer_name.c_str());
+	}
+}
+
+//------------------------------------------------------------------------------
+// Admin port - STATS / PAUSE (plaintext; bind it to loopback or a management
+// network).
+//
+
+void
+Daemon::admin_conn(int fd)
+{
+	Conn c(fd);
+
+	c.set_timeout_ms(30000);
+
+	while (! g_stop.load()) {
+		uint8_t type = 0;
+		std::string payload;
+
+		if (! c.recv_frame(type, payload)) {
+			return;
+		}
+
+		Reader r(payload);
+		Writer w;
+
+		if (type == F_STATS) {
+			w.str32(stats_json());
+
+			if (! c.send_frame(F_STATS_REPLY, w.b)) {
+				return;
+			}
+		}
+		else if (type == F_PAUSE) {
+			bool on = r.u8() != 0;
+
+			if (paused_.exchange(on) != on) {
+				LOG_W("shipping %s by admin request", on ? "PAUSED" : "RESUMED");
+			}
+
+			if (! c.send_frame(F_PAUSE_ACK, "")) {
+				return;
+			}
+		}
+		else {
+			return;
+		}
+	}
+}
+
+void
+Daemon::admin_main()
+{
+	int lfd = -1;
+
+	while (! g_stop.load()) {
+		lfd = tcp_listen(cfg_.admin_host, cfg_.admin_port);
+
+		if (lfd >= 0) {
+			break;
+		}
+
+		LOG_W("cannot listen for admin on %s:%d - retrying", cfg_.admin_host.c_str(),
+				cfg_.admin_port);
+		sleep_ms(5000);
 	}
 
-	close_fd(fd);
+	LOG_I("admin on %s:%d", cfg_.admin_host.c_str(), cfg_.admin_port);
+
+	while (! g_stop.load()) {
+		struct pollfd pfd = { lfd, POLLIN, 0 };
+
+		if (poll(&pfd, 1, 200) != 1) {
+			continue;
+		}
+
+		int fd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+
+		if (fd >= 0) {
+			std::thread([this, fd] { admin_conn(fd); }).detach();
+		}
+	}
+
+	close_fd(lfd);
 }
 
 //==============================================================================
@@ -1971,7 +2453,7 @@ std::string
 Daemon::stats_json()
 {
 	std::string s;
-	char buf[1024];
+	char buf[2048];
 	uint64_t now = local_now_ms_.load();
 
 	snprintf(buf, sizeof(buf),
@@ -1992,11 +2474,28 @@ Daemon::stats_json()
 	s += buf;
 
 	snprintf(buf, sizeof(buf),
+			"\"link\":{\"tls\":%s,\"psk\":%s,\"certs\":%s,\"compression\":%s,\"streams\":%u,"
+			"\"delta\":%s,\"apply_direct\":%s,\"router_nodes\":%u,"
+			"\"router_mapped\":%u},",
+			tls_.enabled() ? "true" : "false", cfg_.peer_keys.empty() ? "false" : "true",
+			tls_.certs() ? "true" : "false", cfg_.compression ? "true" : "false",
+			cfg_.peer_streams, cfg_.delta_ship ? "true" : "false",
+			cfg_.apply_direct ? "true" : "false", router_.n_nodes(), router_.n_mapped());
+	s += buf;
+
+	snprintf(buf, sizeof(buf),
 			"\"inbound\":{\"connections\":%lu,\"active\":%lu,\"batches\":%lu,"
-			"\"applied\":%lu,\"lost\":%lu,\"skipped\":%lu,\"failed\":%lu},\"peers\":[",
+			"\"applied\":%lu,\"lost\":%lu,\"skipped\":%lu,\"failed\":%lu,"
+			"\"need_full\":%lu,\"direct\":%lu,\"local\":%lu,\"direct_fallback\":%lu,"
+			"\"rejected_addr\":%lu,\"rejected_tls\":%lu,\"rejected_hello\":%lu,"
+			"\"wire_bytes\":%lu,\"raw_bytes\":%lu},\"peers\":[",
 			rstats_.n_connections.load(), rstats_.n_active.load(),
 			rstats_.n_batches.load(), rstats_.n_applied.load(),
-			rstats_.n_lost.load(), rstats_.n_skipped.load(), rstats_.n_failed.load());
+			rstats_.n_lost.load(), rstats_.n_skipped.load(), rstats_.n_failed.load(),
+			rstats_.n_need_full.load(), rstats_.n_direct.load(), rstats_.n_local.load(),
+			rstats_.n_direct_fallback.load(), rstats_.n_rejected_addr.load(),
+			rstats_.n_rejected_tls.load(), rstats_.n_rejected_hello.load(),
+			rstats_.bytes.wire_in.load(), rstats_.bytes.raw_in.load());
 	s += buf;
 
 	bool first = true;
@@ -2013,7 +2512,10 @@ Daemon::stats_json()
 				"\"records_shipped\":%lu,\"bins_shipped\":%lu,\"batches\":%lu,"
 				"\"recoveries\":%lu,\"gain_recoveries\":%lu,\"handoff_skips\":%lu,"
 				"\"ring_gaps\":%lu,\"scan_catchups\":%lu,\"errors\":%lu,"
-				"\"skipped_remote\":%lu,\"connects\":%lu,\"now_ms\":%lu}",
+				"\"skipped_remote\":%lu,\"connects\":%lu,\"streams\":%u,"
+				"\"tls\":%s,\"auth\":\"%s\",\"zstd\":%s,\"delta_records\":%lu,\"need_full\":%lu,"
+				"\"wire_bytes_out\":%lu,\"raw_bytes_out\":%lu,"
+				"\"wire_bytes_in\":%lu,\"raw_bytes_in\":%lu,\"now_ms\":%lu}",
 				first ? "" : ",", p->cfg.name.c_str(),
 				p->connected.load() ? "true" : "false",
 				p->recovering.load() ? "true" : "false", lst,
@@ -2027,7 +2529,12 @@ Daemon::stats_json()
 				p->n_recoveries.load(), p->n_gain_recoveries.load(),
 				p->n_handoff_skips.load(), p->n_ring_gaps.load(),
 				p->n_scan_catchups.load(), p->n_ship_errors.load(),
-				p->n_skipped_remote.load(), p->n_connects.load(), now);
+				p->n_skipped_remote.load(), p->n_connects.load(), p->streams.load(),
+				p->link_tls.load() ? "true" : "false",
+				! tls_.enabled() ? "none" : tls_.psk_for(p->cfg.name) != nullptr ? "psk" : "cert",
+				p->link_zstd.load() ? "true" : "false", p->n_delta_records.load(),
+				p->n_need_full.load(), p->bytes.wire_out.load(), p->bytes.raw_out.load(),
+				p->bytes.wire_in.load(), p->bytes.raw_in.load(), now);
 		s += buf;
 		first = false;
 	}
@@ -2129,6 +2636,33 @@ Daemon::metrics_text()
 			(double)rstats_.n_failed.load(), "result=\"retry\"");
 	m.val("apply_queue_batches", "gauge", "Batches waiting in the apply pool",
 			(double)apply_pool_.queued());
+	m.val("inbound_need_full_total", "counter",
+			"Delta records absent here - the sender re-ships them in full",
+			(double)rstats_.n_need_full.load());
+	m.val("apply_route_total", "counter",
+			"Received records applied, by route (direct - on the partition's master)",
+			(double)rstats_.n_direct.load(), "route=\"direct\"");
+	m.val("apply_route_total", "counter", "",
+			(double)rstats_.n_local.load(), "route=\"local\"");
+	m.val("apply_direct_fallbacks_total", "counter",
+			"Direct applies that fell back to the local node (master unreachable)",
+			(double)rstats_.n_direct_fallback.load());
+	m.val("router_mapped_partitions", "gauge",
+			"Partitions with a known master in the partition map",
+			(double)router_.n_mapped());
+	m.val("inbound_rejected_total", "counter",
+			"Inbound connections refused, by reason",
+			(double)rstats_.n_rejected_addr.load(), "reason=\"peer_allow\"");
+	m.val("inbound_rejected_total", "counter", "",
+			(double)rstats_.n_rejected_tls.load(), "reason=\"tls\"");
+	m.val("inbound_rejected_total", "counter", "",
+			(double)rstats_.n_rejected_hello.load(), "reason=\"hello\"");
+	m.val("inbound_bytes_total", "counter",
+			"Inbound peer link bytes (wire - as received, raw - decompressed)",
+			(double)rstats_.bytes.wire_in.load(), "kind=\"wire\"");
+	m.val("inbound_bytes_total", "counter", "",
+			(double)rstats_.bytes.raw_in.load(), "kind=\"raw\"");
+	m.val("tls_enabled", "gauge", "1 if peer links use TLS", tls_.enabled() ? 1 : 0);
 
 	for (auto& p : peers_) {
 		std::string l = "peer=\"" + p->cfg.name + "\"";
@@ -2182,6 +2716,33 @@ Daemon::metrics_text()
 				(double)p->n_skipped_remote.load(), l);
 		m.val("peer_connects_total", "counter", "Successful connects to the peer",
 				(double)p->n_connects.load(), l);
+		m.val("peer_streams", "gauge", "Connected streams to the peer",
+				p->streams.load(), l);
+		m.val("peer_link_tls", "gauge", "1 if the link to the peer is TLS",
+				p->link_tls.load() ? 1 : 0, l);
+		m.val("peer_link_compressed", "gauge", "1 if the link to the peer is zstd-compressed",
+				p->link_zstd.load() ? 1 : 0, l);
+		m.val("peer_bytes_total", "counter",
+				"Outbound link bytes (wire - as sent, raw - before compression)",
+				(double)p->bytes.wire_out.load(), l + ",dir=\"out\",kind=\"wire\"");
+		m.val("peer_bytes_total", "counter", "",
+				(double)p->bytes.raw_out.load(), l + ",dir=\"out\",kind=\"raw\"");
+		m.val("peer_bytes_total", "counter", "",
+				(double)p->bytes.wire_in.load(), l + ",dir=\"in\",kind=\"wire\"");
+		m.val("peer_bytes_total", "counter", "",
+				(double)p->bytes.raw_in.load(), l + ",dir=\"in\",kind=\"raw\"");
+		{
+			uint64_t wo = p->bytes.wire_out.load();
+			m.val("peer_compression_ratio", "gauge",
+					"Outbound raw / wire bytes (1 - uncompressed)",
+					wo == 0 ? 1.0 : (double)p->bytes.raw_out.load() / (double)wo, l);
+		}
+		m.val("peer_delta_records_total", "counter",
+				"Records shipped with only their changed bins",
+				(double)p->n_delta_records.load(), l);
+		m.val("peer_need_full_total", "counter",
+				"Delta records the peer lacked - re-shipped in full",
+				(double)p->n_need_full.load(), l);
 		m.val("peer_full_resync", "gauge",
 				"1 while re-shipping everything (peer cluster lost its data)",
 				p->resync_all.load() ? 1 : 0, l);

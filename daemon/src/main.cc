@@ -2,7 +2,9 @@
 //
 //   aerospike-ce-xdr --config <file>                 run the daemon
 //   aerospike-ce-xdr --stats <host:port>             print a daemon's stats (JSON)
+//                                                    (its admin-listen, default 127.0.0.1:3101)
 //   aerospike-ce-xdr --pause <host:port> on|off      stop / resume a daemon's shipping
+//   aerospike-ce-xdr --gen-key                       print a new peer-key (64 hex digits)
 //   aerospike-ce-xdr --version                       print the version
 
 #include <csignal>
@@ -10,9 +12,12 @@
 #include <cstring>
 #include <string>
 
+#include <openssl/rand.h>
+
 #include "config.h"
 #include "daemon.h"
 #include "peer.h"
+#include "transport.h"
 #include "util.h"
 #include "version.h"
 
@@ -43,16 +48,16 @@ admin(const std::string& addr, uint8_t type, const std::string& payload)
 		return 1;
 	}
 
+	Conn c(fd);
 	uint8_t rtype = 0;
 	std::string resp;
 
-	if (! send_frame(fd, type, payload) || ! recv_frame(fd, rtype, resp)) {
+	c.set_timeout_ms(10000);
+
+	if (! c.send_frame(type, payload) || ! c.recv_frame(rtype, resp)) {
 		fprintf(stderr, "request failed\n");
-		close_fd(fd);
 		return 1;
 	}
-
-	close_fd(fd);
 
 	if (rtype == F_STATS_REPLY) {
 		Reader r(resp);
@@ -72,6 +77,7 @@ usage()
 			"usage: aerospike-ce-xdr --config <file>\n"
 			"       aerospike-ce-xdr --stats <host:port>\n"
 			"       aerospike-ce-xdr --pause <host:port> on|off\n"
+			"       aerospike-ce-xdr --gen-key > /etc/aerospike-ce-xdr/<dc1>-<dc2>.key\n"
 			"       aerospike-ce-xdr --version\n");
 }
 
@@ -81,6 +87,19 @@ main(int argc, char** argv)
 	if (argc == 2 && (strcmp(argv[1], "--version") == 0 ||
 			strcmp(argv[1], "-V") == 0)) {
 		printf("aerospike-ce-xdr %s\n", CE_XDR_VERSION);
+		return 0;
+	}
+
+	if (argc == 2 && strcmp(argv[1], "--gen-key") == 0) {
+		// One key per DC pair - copy the same file to both DCs (chmod 640).
+		unsigned char k[32];
+
+		if (RAND_bytes(k, sizeof(k)) != 1) {
+			fprintf(stderr, "no randomness\n");
+			return 1;
+		}
+
+		printf("%s\n", hex(k, sizeof(k)).c_str());
 		return 0;
 	}
 
@@ -116,6 +135,11 @@ main(int argc, char** argv)
 	signal(SIGPIPE, SIG_IGN);
 
 	Daemon d(cfg);
+
+	if (! d.init(err)) {
+		fprintf(stderr, "TLS setup failed: %s\n", err.c_str());
+		return 2;
+	}
 
 	return d.run();
 }

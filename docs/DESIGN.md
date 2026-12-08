@@ -1,6 +1,6 @@
 # aerospike-ce-xdr 설계서 (구현 기준)
 
-이 문서는 **지금 구현되어 있는 설계**를 설명한다. 대상 버전은 `VERSION` 8.1.2.5다.
+이 문서는 **지금 구현되어 있는 설계**를 설명한다. 대상 버전은 `VERSION` 8.1.2.5-2(CE 8.1.2.5, 패키지 리비전 2)다.
 
 - 조사 결과와 원래 개발 계획은 [`reports/에어로스파이크 엔터프라이즈 XDR 기능 분석.md`](../reports/에어로스파이크%20엔터프라이즈%20XDR%20기능%20분석.md)에 있다. 계획과 구현이 다른 점은 그 보고서의 Part D와 이 문서 13장에 정리했다.
 - 빌드, 테스트, 운영, 성능은 [README](../README.md)에서 다룬다.
@@ -14,7 +14,7 @@
 5. 서버 패치
 6. 서버 ↔ 데몬 제어 프로토콜
 7. 데몬 구조와 전송 경로
-8. 데몬 ↔ 데몬 프로토콜
+8. 데몬 ↔ 데몬 프로토콜과 WAN 전송
 9. 클러스터
 10. 삭제와 tombstone 회수
 11. 장애 처리
@@ -43,7 +43,7 @@
  DC1 (src-id 1)                                                   DC2 (src-id 2)
 ┌─────────────────────────────────────────┐                     ┌─────────────────────────────────────────┐
 │ node n1                                 │                     │ node m1                                 │
-│  ┌───────────────┐ loopback ┌─────────┐ │   TCP :3100         │ ┌─────────┐ loopback ┌───────────────┐  │
+│  ┌───────────────┐ loopback ┌─────────┐ │ TLS+zstd :3100 ×N   │ ┌─────────┐ loopback ┌───────────────┐  │
 │  │ asd (patched) │◀────────▶│ ce-xdr  │◀┼─────────────────────┼▶│ ce-xdr  │◀────────▶│ asd (patched) │  │
 │  └───────────────┘  :3000   └────┬────┘ │  BATCH / ACK / HB   │ └────┬────┘  :3000   └───────────────┘  │
 │ node n2   (same)                 │:9146 │                     │      │:9146   node m2   (same)          │
@@ -58,7 +58,8 @@
 ```
 
 - **노드마다** 패치된 `asd`와 `aerospike-ce-xdr`를 함께 둔다. 데몬은 자기 노드에 loopback(127.0.0.1:3000)으로만 붙는다. 서버가 제어 명령을 loopback에서만 받기 때문이다.
-- 각 데몬은 `peer` 목록에 있는 원격 DC 데몬 **하나**에 붙는다. 시작 위치는 `node_id % n`이고, 실패하면 목록의 다음 주소로 넘어간다. 원격 DC의 데몬들이 이 DC의 데몬들에 고르게 나뉘어 붙는다.
+- 각 데몬은 `peer` 목록에 있는 원격 DC 데몬 **하나**에 `peer-streams`개 연결(스트림)로 붙는다. 시작 위치는 `node_id % n`이고, 실패하면 목록의 다음 주소로 넘어간다. 원격 DC의 데몬들이 이 DC의 데몬들에 고르게 나뉘어 붙는다.
+- 받은 레코드는 그 레코드의 **파티션 master 노드에 직접** 쓴다(router, 8.7절). 그래서 데몬은 같은 DC 다른 노드의 서비스 포트(3000)에도 접속한다. 제어 명령(type 5)만 loopback 전용이고 XDR write는 어느 노드에서나 받는다.
 - 서버만 설치하면 변경을 **기록만** 하고 보내지는 않는다. 복제가 일어나려면 데몬이 꼭 있어야 한다.
 - Prometheus가 각 데몬의 `:9146/metrics`를 수집(pull)한다. 데몬이 메트릭을 push하지는 않는다.
 
@@ -78,10 +79,12 @@
                      PULL/READ_META/SCAN/...       │ XDR write (apply pool)
 ┌───────────────────────────────┴──────────────────┴───────────────┐
 │ aerospike-ce-xdr                                                 │
-│  shipper (1 per peer)   ring → dedupe → READ_META → BATCH ───────┼─▶ peer
-│                         recovery / scan catch-up / handoff scan  │
-│  receiver               HELLO · BATCH · HEARTBEAT · STATS ◀──────┼── peer
-│   └ apply pool          apply-threads workers, ordered acks      │
+│  shipper (1 per peer)   ring → dedupe → READ_META → delta → BATCH┼─▶ peer
+│                         recovery / scan catch-up / handoff scan  │  (TLS, zstd,
+│  receiver               HELLO · BATCH · HEARTBEAT ◀──────────────┼── N streams)
+│   └ apply pool          workers → partition master (router)      │
+│  router (1 s)           peers-clear-std + replicas:max=1         │
+│  admin                  STATS · PAUSE on admin-listen :3101      │
 │  publisher (1 s)        CLUSTER view · _ce_xdr progress records  │
 │                         cluster LST · safe-LUT · epoch · alarms  │
 │  metrics HTTP           GET /metrics /health                     │
@@ -97,8 +100,9 @@ client ──put──▶ DC1 master asd
                  3. append (digest, lut) to the change ring   ← master only
 DC1 daemon ◀─PULL─ ring (every pull-interval-ms)
             4. dedupe digests, READ_META: all bins + stamps, tombstones, void-time, rec-lut
-            5. BATCH ──WAN──▶ DC2 daemon (up to max-inflight-batches unacked)
-DC2 daemon  6. XDR write to local asd (proxied to the master if needed)
+            5. keep only bins DC2 lacks (delta), BATCH ──TLS/zstd──▶ DC2 daemon
+               (round-robin over streams, up to max-inflight-batches unacked)
+DC2 daemon  6. XDR write to the partition's master asd (router; local node as fallback)
 DC2 asd     7. per bin: apply only if incoming stamp > current (else LOST_CONFLICT)
             8. not put in the ring (XDR writes are never re-shipped)
 DC2 daemon ──BATCH_ACK──▶ DC1 daemon: 9. LST advances, checkpoint in _ce_xdr
@@ -140,7 +144,7 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 | 파일 | 변경 |
 |---|---|
 | `as/include/base/xdr_ext.h`, `as/src/base/xdr_ext.c` (신규) | 변경 링, type-5 제어 명령(6장), tomb raider, floor/tombstone 헬퍼, stamp 인코딩 |
-| `as/src/transaction/rw_utils_ce.c` | bin 단위 resolve, stamp 적용, 삭제를 쓰기로 변환, HLC, void-time LWW, skew 상한, 실패 시 unwind. field 251(void-time + rec-lut) 처리 |
+| `as/src/transaction/rw_utils_ce.c` | bin 단위 resolve, stamp 적용, 삭제를 쓰기로 변환, HLC, void-time LWW, skew 상한, 실패 시 unwind. field 251(void-time + rec-lut + 플래그) 처리, 없는 레코드에 온 delta는 `NOT_FOUND`로 거부 |
 | `as/src/base/bin_ce.c`, `record_ce.c`, `as/src/storage/flat_ce.c` | bin tombstone 상태, cemetery 통계와 set-index 처리, src-id와 cemetery 플래그 영속화 |
 | `as/src/base/record.c` | **replica 쓰기는 링에 넣지 않는다.** 레코드는 그 쓰기를 실행한 master의 데몬만 보낸다. |
 | `as/src/transaction/write.c`, `read_touch.c`, `as/src/base/udf_record.c` | replace 시 기존 bin 읽기, read-touch와 UDF에서 bin LUT 고정 |
@@ -171,9 +175,9 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 데몬은 다음 형식의 **XDR write**로 반영을 요청한다.
 - `INFO1_XDR` 비트
 - op마다 8바이트 stamp(tombstone은 NULL particle)
-- field 251: void-time(be32) + 원본 rec-lut(be64)
+- field 251: void-time(be32) + 원본 rec-lut(be64) [+ u8 플래그: `0x01 DELTA`]. DELTA면 레코드가 이 쓰기 전에 없던 경우(generation 0) `AS_ERR_NOT_FOUND`로 거부한다(8.6절).
 
-일반 쓰기처럼 proxy와 replica 복제를 거치므로, 받은 노드가 master가 아니어도 된다.
+일반 쓰기처럼 proxy와 replica 복제를 거치므로, 받은 노드가 master가 아니어도 된다. 제어 명령과 달리 XDR write는 loopback이 아닌 곳에서도 받는다. 데몬은 레코드를 파티션 master에 직접 보낸다(8.7절).
 
 ## 7. 데몬 구조와 전송 경로
 
@@ -181,9 +185,11 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 
 | 구성요소 | 역할 |
 |---|---|
-| shipper (peer당 1) | 연결과 HELLO, PULL → digest 중복 제거 → READ_META → BATCH 전송을 맡는다. 최대 `max-inflight-batches`(16)개를 ack 없이 보내 WAN RTT를 숨긴다. heartbeat로 자기 LST와 클러스터 LST를 알린다. 복구, scan catch-up, handoff 스캔도 실행한다. |
+| shipper (peer당 1) | 연결(스트림 N개, TLS, HELLO)과 PULL → digest 중복 제거 → READ_META → delta 선별 → BATCH 전송을 맡는다. 배치는 스트림에 round-robin으로 나누고 최대 `max-inflight-batches`(64)개를 ack 없이 보내 WAN RTT를 숨긴다. heartbeat로 자기 LST와 클러스터 LST를 알린다. 복구, scan catch-up, handoff 스캔도 실행한다. |
 | receiver | 연결마다 하나씩 둔다. 프레임을 해석해 배치를 **apply pool**에 넘긴다. 배치는 동시에 적용해도 LWW라 결과가 같다. ack는 연결별 acker가 순서대로 보낸다. 일시 오류는 재시도한다. |
-| apply pool | `apply-threads`(32)개 워커가 각자 로컬 연결로 XDR write를 보낸다. |
+| apply pool | `apply-threads`(32)개 워커가 레코드마다 파티션 master 노드 연결로 XDR write를 보낸다(워커마다 노드별 연결). master를 모르거나 접속이 실패하면 로컬 노드로 보내고, 그 노드는 5초 동안 피한다. |
+| router (1초) | 로컬 노드의 `node`, `peers-clear-std`로 클러스터 노드 주소를, 노드마다 `replicas:max=1`로 master 비트맵을 얻어 파티션 → 노드 표를 만든다. 같은 파티션을 두 노드가 주장하면 regime이 큰 쪽을 쓴다. |
+| admin | `admin-listen`(기본 127.0.0.1:3101)에서 STATS/PAUSE를 받는다(평문). |
 | publisher (1초) | 클러스터 뷰 갱신(파티션 획득 감지), epoch 확인, 진행 기록, 클러스터 LST와 safe-LUT 계산, 알람, 떠난 노드 기록 정리, 통계 로그를 맡는다. |
 | metrics | `metrics-listen`(기본 0.0.0.0:9146)에서 `GET /metrics`, `/`, `/health`를 응답하는 작은 HTTP 서버다. |
 
@@ -209,22 +215,99 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 - 데몬은 단절 중 큐에 쌓아 두지 않으므로 메모리가 늘지 않는다.
 - LST는 1초마다 `_ce_xdr`에 기록(checkpoint)된다. 데몬이 재시작하면 그 값부터 복구한다.
 
-## 8. 데몬 ↔ 데몬 프로토콜 (v2)
+## 8. 데몬 ↔ 데몬 프로토콜과 WAN 전송
 
-TCP :3100을 쓴다. 프레임은 `u32le 길이(type 포함) | u8 type | payload`이고 정수는 LE다.
+### 8.1 계층
+
+```
+ BATCH / ACK / HEARTBEAT ...          (protocol v3, 8.2)
+ frame: u32le len | u8 type | payload  type bit 0x80 = payload is zstd (8.4)
+ TLS 1.3: pre-shared key or certificates (8.5, optional but required on a WAN)
+ TCP :3100 × peer-streams              (8.3)
+```
+
+### 8.2 프레임 (v3)
 
 | 프레임 | 내용 |
 |---|---|
-| `HELLO` | u8 프로토콜 버전(2), u8 src-id, str16 dc-name, str16 namespace, u64 node-id |
-| `HELLO_ACK` | u8 src-id, str16 dc-name, u64 **클러스터 epoch**, u64 node-id. src-id가 0이거나 자기와 같으면 연결을 끊는다. |
-| `BATCH` / `BATCH_ACK` | u64 batch-id, 레코드[] / batch-id, applied, lost, skipped, failed |
-| `HEARTBEAT` / `HB_ACK` | 보내는 노드의 LST, 보내는 **클러스터**의 LST / 클러스터 epoch |
-| `STATS` / `STATS_REPLY` | 운영용 JSON(`aerospike-ce-xdr --stats host:3100`) |
-| `PAUSE` / `PAUSE_ACK` | 전송 일시정지(테스트와 운영용) |
+| `HELLO` | u8 버전(3), u8 src-id, str16 dc-name, str16 namespace, u64 node-id, u8 features(`FEAT_ZSTD`) |
+| `HELLO_ACK` | u8 src-id, str16 dc-name, u64 **클러스터 epoch**, u64 node-id, u8 수락한 features. 보내는 쪽은 src-id가 0이거나 자기와 같거나, dc-name이 기대한 peer가 아니면 끊는다. 이 프레임 다음부터 압축한다. |
+| `BATCH` | uv batch-id, uv 레코드 수, uv base-lut, 레코드[] |
+| `BATCH_ACK` | uv batch-id, uv applied, uv lost, uv skipped, uv failed, uv n, **need-full digest[20] × n** |
+| `HEARTBEAT` / `HB_ACK` | 보내는 노드의 LST, 보내는 **클러스터**의 LST / 클러스터 epoch. 첫 스트림에서, 배치가 하나도 날아가는 중이 아닐 때만 보낸다. |
+| `STATS` / `PAUSE` | 관리 포트 전용(TLS를 끈 경우만 peer 포트에서도, HELLO 전에 한해). |
 
-레코드 형식:
-- digest[20], u8 flags(cemetery), u32 void-time, u64 rec-lut, str8 set, str32 key
-- u16 bin 수, bin마다 (str8 이름, u64 lut, u8 src, u8 tomb, u8 particle 타입, str32 값)
+레코드(uv = unsigned LEB128, sv = zigzag varint):
+
+```
+uv flags (CEMETERY | DELTA | SET | KEY) · digest[20] · uv void-time
+sv (rec-lut − 앞 레코드 rec-lut)        ← 배치 안에서 차이만
+[strv set] [strv key] · uv n-bins · [u8 기본 src]
+bin × n:  u8 h (TOMB | SRC | LUT_EQ | INT) · strv 이름
+          [sv (rec-lut − bin lut)] (LUT_EQ면 생략) · [u8 src] (기본 src와 다를 때만)
+          tomb이 아니면 u8 particle 타입 · INT면 sv 정수, 아니면 strv 값
+```
+
+v2(고정폭 정수, 길이 str8/str32)와 비교하면 레코드 헤더는 약 40B에서 약 27B로, 정수 bin은 약 24B + 이름에서 약 4~8B + 이름으로 준다(그 뒤 zstd). 받는 쪽은 HELLO의 버전에 따라 v2와 v3를 모두 해석하고, ack도 그 버전으로 쓴다. 보내는 쪽은 v3만 쓴다. 그래서 한 DC씩 올리면 먼저 올린 쪽에서 나가는 방향만 잠시 멈추고, 상대가 올라오면 LST부터 따라잡는다.
+
+### 8.3 다중 스트림
+
+- 원격 데몬 하나에 `peer-streams`(기본 2)개 연결을 연다. 배치는 round-robin으로 나누고, ack는 **보낸 순서대로** 기다린다. 각 스트림은 받은 순서대로 ack하므로, 맨 앞 배치의 스트림에서 다음에 오는 ack가 곧 그 배치의 ack다.
+- 창 = `peer-streams × max-inflight-batches × batch-records`. 처리량 상한은 대략 창 ÷ RTT다. 스트림을 늘리면 TCP 혼잡 창과 손실 복구도 연결마다 따로 돌아서, 손실이 있는 장거리 링크에서 하나의 연결보다 처리량이 훨씬 높다.
+- 스트림 하나라도 실패하면 링크 전체를 닫고 다시 연결한 뒤 LST 이후를 다시 보낸다. 중복은 LWW라 무해하다.
+
+### 8.4 압축
+
+- HELLO/HELLO_ACK로 양쪽이 동의하면 연결의 **방향마다 zstd 스트림 하나**(level `compression-level`, window 8MiB)를 쓴다.
+- 프레임마다 `ZSTD_e_flush`라서 프레임 하나가 따로 풀리고 지연이 늘지 않는다. window가 프레임을 넘어가므로, 앞서 보낸 set·bin 이름·값의 반복이 뒤 배치에서 사전처럼 쓰인다.
+- 128B 미만 payload(ack, heartbeat)는 압축하지 않는다. 받는 쪽은 압축 해제 크기를 512MiB로 제한한다.
+
+### 8.5 보안
+
+**기본: TLS 1.3 외부 PSK(`peer-key`)**
+
+- DC 쌍마다 32바이트 키를 양쪽 설정에 둔다. 인증서가 필요 없다.
+- PSK identity는 `<접속하는 DC>.<키 id>`이고, 키 id는 `SHA-256("aerospike-ce-xdr psk id v1" ‖ key)`의 앞 8바이트(16진수)다. 받는 쪽은 이 값으로 키를 고른다(교체 중 여러 키). 키 자체는 드러나지 않는다.
+- 키는 `TLS_AES_128_GCM_SHA256`에 묶인다. 서버가 다른 해시의 suite를 고르면 OpenSSL이 PSK를 버리므로, PSK를 쓰면 TLS 1.3 suite를 SHA-256 계열(AES-128-GCM, ChaCha20-Poly1305)로 제한한다.
+- 키 교환은 `psk_dhe_ke`(OpenSSL 기본, `SSL_OP_ALLOW_NO_DHE_KEX`를 켜지 않음)다. 키가 나중에 새어도 지난 트래픽은 풀리지 않는다.
+- 보내는 쪽은 `SSL_set_psk_use_session_callback`으로 키를 내민다. 핸드셰이크가 끝난 뒤 `SSL_session_reused`로 서버가 키를 받았는지 확인한다(인증서로 내려가면 실패로 본다).
+- 받는 쪽은 `SSL_CTX_set_psk_find_session_callback`으로 identity → 키를 찾는다. 찾으면 그 키의 DC를 SSL에 기록한다. 모르는 identity면 PSK 없이 진행되고, 인증서가 없으니 핸드셰이크가 실패한다. 피어 검증을 켠 채 PSK를 resumption으로 쓰려면 session id context가 있어야 한다(`SSL_CTX_set_session_id_context`).
+- HELLO 단계: `peer-key`가 있는 DC라면 **링크를 인증한 키의 DC == HELLO의 dc-name**이어야 받는다.
+
+**선택: 인증서(mutual TLS)**
+
+- `tls-cert`, `tls-key`, `tls-ca`를 주면, `peer-key`가 없는 peer와 인증서로 붙는다. 최소 버전은 1.3이고, `tls-min-version 1.2`면 1.2도 허용하되 ECDHE + AES-GCM/ChaCha20만 쓴다.
+- 보내는 쪽: 상대 인증서가 CA에 연결되고 `tls-name <peer>`(기본: peer DC 이름)를 DNS SAN/CN으로 갖는지 확인한다(`SSL_set1_host`).
+- 받는 쪽: 클라이언트 인증서를 요구한다(`VERIFY_FAIL_IF_NO_PEER_CERT`). HELLO의 dc-name이 설정된 peer여야 하고, 그 DC의 `tls-name`이 클라이언트 인증서에 있어야 한다(`X509_check_host`).
+
+**공통**
+
+- 하나라도 켜면 전부 암호화다. `peer-key`도 인증서도 없는 peer가 있으면 기동을 거부한다. 압축, 재협상, 세션 티켓은 끈다.
+- 망 제한은 서버 방화벽이 기본이다. 데몬의 `peer-allow`(CIDR)는 선택이며, 목록 밖의 주소는 accept 직후 끊는다(IPv4-mapped IPv6 포함).
+- 관리 분리: STATS/PAUSE는 `admin-listen`(기본 loopback)으로 옮겼다. TLS를 켜면 peer 포트는 관리 요청을 받지 않는다.
+- 구현: TLS 소켓은 non-blocking이고 대기는 `poll()`로 한다. 수신 연결에서는 reader와 acker 두 스레드가 SSL 객체 하나를 쓰므로, SSL 호출은 mutex로 직렬화하고 대기는 mutex 밖에서 한다. 그래서 오래 기다리는 read가 write를 막지 않는다.
+
+### 8.6 delta와 need-full
+
+보내는 쪽은 원격이 이미 가진 bin을 보내지 않는다. 레코드마다 다음을 계산한다.
+
+```
+since = min(이 노드 LST, 클러스터 LST)       ← 이보다 작은 stamp는 원격에 모두 있다 (resync_all이면 0 = 전체)
+floor = max(since, acked[digest] + 1)        ← acked: 원격이 ack한 그 레코드 상태의 최대 bin stamp
+보낼 bin = src == 로컬 DC 이고 lut ≥ floor 인 bin
+비었으면 가장 최신 bin 하나 (touch처럼 void-time만 바뀐 경우를 위해)
+일부만 보내면 DELTA 플래그
+```
+
+- **acked 캐시**: peer마다 direct-mapped 2^18칸(digest, upto, gen)이다. ack를 받은 배치의 레코드만 넣는다. **클러스터가 바뀌면**(다른 노드가 이 레코드에 더 낮은 stamp를 썼을 수 있음) 그리고 **원격 epoch이 바뀌면**(원격 데이터 유실) generation을 올려 전부 무효로 만든다. 같은 노드에서는 HLC 때문에 새 로컬 stamp가 레코드의 기존 stamp보다 항상 크므로 upto 아래에 새 bin이 생기지 않는다.
+- **원격 출처 bin**은 delta에서 보내지 않는다. 그 bin을 만든 DC가 원격에 직접 보낸다(full mesh 전제). cemetery 레코드(삭제)는 항상 전체를 보낸다.
+- **need-full**: 서버는 field 251의 플래그 바이트(`XDR_WRITE_F_DELTA`)를 보고, 레코드가 없던 상태(generation 0, 새로 만들거나 만료된 레코드)면 `AS_ERR_NOT_FOUND`로 거부한다. 수신 데몬은 그 digest를 ack의 need-full 목록에 넣는다. 보내는 쪽은 `ship_digests`가 끝나기 전에 그 레코드들을 전체 상태로 다시 보낸다. 그래서 LST를 올릴 때는 원격이 레코드 전체를 갖고 있다.
+
+### 8.7 직접 적용 (router)
+
+- 1초마다 로컬 노드에서 `node`와 `peers-clear-std`(`gen,port,[[NODEID,tls,[addr[:port],...]],...]`)를 읽어 노드 주소를 얻는다. 노드마다 `replicas:max=1`(`ns:regime,1,<base64 4096-bit>`, 비트 순서 `0x80 >> (pid & 7)`)을 읽어 master 표를 만든다.
+- apply 워커는 노드 인덱스별 연결을 들고, 레코드의 파티션 master로 XDR write를 보낸다. 자기 노드가 master면 loopback 연결을 쓴다.
+- 표가 낡았으면 받은 노드가 proxy한다(정확성 영향 없음). 접속이 안 되면 로컬 노드로 보내고 그 노드를 5초간 피한다. `apply_route_total{route}`와 `apply_direct_fallbacks_total`로 본다.
 
 ## 9. 클러스터
 
@@ -302,7 +385,7 @@ UDF 삭제는 floor 없이 bin tombstone만 남긴다. batch 삭제와 내부 �
 ### 12.1 패키지와 설치되는 것
 
 ```
-aerospike-ce-xdr-server-8.1.2.5-1-<distro>        aerospike-ce-xdr-8.1.2.5-1-<distro>
+aerospike-ce-xdr-server-8.1.2.5-2-<distro>        aerospike-ce-xdr-8.1.2.5-2-<distro>
  ├ /usr/bin/asd (patched), asd-coldstart           ├ /usr/bin/aerospike-ce-xdr
  ├ /usr/lib/systemd/system/aerospike.service       ├ /usr/lib/systemd/system/aerospike-ce-xdr.service
  ├ /etc/aerospike/aerospike.conf        (conffile) │    (DynamicUser, After=aerospike.service, not enabled)
@@ -343,7 +426,7 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
 | 결정 | 선택 | 이유 |
 |---|---|---|
 | 전송 위치 | 별도 데몬(EE는 asd 내부) | 사용자 요구사항이다. 서버 패치를 작게 유지해 CE 버전을 따라가기 쉽고, WAN 장애가 asd에 번지지 않는다. 데몬은 서버를 멈추지 않고 교체할 수 있다. |
-| 데몬 언어 | C++17, 외부 의존성 없음 | 사용자 결정. 공개 클라이언트가 op stamp를 지원하지 않아 자체 와이어 코덱이 필요하다. |
+| 데몬 언어 | C++17, 의존성은 OpenSSL과 zstd뿐 | 사용자 결정. 공개 클라이언트가 op stamp를 지원하지 않아 자체 와이어 코덱이 필요하다. TLS와 압축은 검증된 라이브러리를 쓴다. |
 | 충돌 해결 단위 | bin, (LUT, src-id) LWW | 사용자 요구(동시 수정 보존, 최신 우선). EE bin convergence와 같은 의미론이다. |
 | LUT | HLC, 거부 없음(+60초 skew 상한) | 관측한 값 위의 로컬 쓰기는 인과적으로 나중이므로 이기는 것이 맞다. 애플리케이션에 재시도 로직이 필요 없다. |
 | 삭제 | 모든 삭제를 floor + cemetery로, 양방향 safe point 이후에만 회수 | "삭제 최대한 보장". 늦게 도착한 옛 쓰기에 의한 부활을 원리적으로 막는다. |
@@ -355,3 +438,8 @@ git tag v<VERSION> && push ─▶ .github/workflows/release.yml
 | 메트릭 포트 | 9146 | 공식 aerospike-prometheus-exporter(9145)와 충돌하지 않게 했다. |
 | 버전 | CE 버전 하나(`VERSION`) | 릴리스 버전을 따로 두면 헷갈린다(사용자 결정). |
 | 서버 패키지 이름 | `aerospike-ce-xdr-server`(stock 대체) | stock 업그레이드가 패치 서버를 조용히 덮어쓰지 못하게 했다. |
+| 링크 보안 | TLS 1.3 외부 PSK(DC 쌍별 키, ECDHE) 기본, 인증서 선택, 관리 포트 분리 | 바다 건너 공용망을 지난다(사용자 요구). 인증서 운영이 무겁다는 사용자 판단으로 PSK를 기본으로 했다. 직접 만든 암호화 대신 TLS의 PSK 모드를 써서 재전송·변조 방어를 그대로 얻는다. 인증한 키(또는 인증서)를 HELLO의 DC와 묶어 사칭을 막는다. IP 제한은 서버 방화벽에서 한다(사용자 결정). |
+| 전송량 | delta(LST + acked 캐시) + varint v3 + 연결별 zstd 스트림 | 패킷을 최소로(사용자 요구). 넓은 레코드의 bin 하나 수정이 bin 하나 크기로 간다. 연결 단위 스트림이라 배치 사이 반복도 압축된다. |
+| delta 안전장치 | 서버가 "없는 레코드에 delta"를 거부 → need-full 재전송 | 원격에서 만료·유실된 레코드가 일부 bin만으로 되살아나지 않게 한다. LST는 전체 재전송 ack 뒤에만 오른다. |
+| 다중 스트림 | 같은 원격 데몬에 N개, 전역 FIFO ack | 장거리·손실 링크에서 TCP 하나의 창과 손실 복구가 병목이었다. 순서가 필요 없는 LWW라 ack 순서만 지키면 된다. |
+| 수신 적용 | 파티션 master로 직접(router) | 로컬 노드 경유 시 6대 클러스터에서 약 5/6이 proxy 한 번을 더 거쳤다. 표가 틀려도 서버 proxy가 있어 정확성과 무관하다. |

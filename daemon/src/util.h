@@ -68,6 +68,14 @@ public:
 	void str32(const std::string& s) { u32le((uint32_t)s.size()); bytes(s); }
 	size_t size() const { return b.size(); }
 
+	// LEB128 varint / zigzag-signed varint.
+	void uv(uint64_t v) {
+		while (v >= 0x80) { u8((uint8_t)(v | 0x80)); v >>= 7; }
+		u8((uint8_t)v);
+	}
+	void sv(int64_t v) { uv(((uint64_t)v << 1) ^ (uint64_t)(v >> 63)); }
+	void strv(const std::string& s) { uv(s.size()); bytes(s); }
+
 	void put_be32_at(size_t at, uint32_t v) {
 		for (int i = 3; i >= 0; i--) { b[at + (size_t)i] = (char)(v & 0xff); v >>= 8; }
 	}
@@ -103,6 +111,24 @@ public:
 		std::memcpy(out, p_, n);
 		p_ += n;
 		return true;
+	}
+
+	uint64_t uv() {
+		uint64_t v = 0;
+		for (int shift = 0; shift < 64; shift += 7) {
+			uint8_t c = u8();
+			if (! ok_) { return 0; }
+			v |= (uint64_t)(c & 0x7f) << shift;
+			if ((c & 0x80) == 0) { return v; }
+		}
+		ok_ = false;
+		return 0;
+	}
+	int64_t sv() { uint64_t z = uv(); return (int64_t)(z >> 1) ^ -(int64_t)(z & 1); }
+	std::string strv() {
+		uint64_t n = uv();
+		if (n > left()) { ok_ = false; return {}; }
+		return bytes((size_t)n);
 	}
 
 	Digest digest() { Digest d{}; get(d.data(), d.size()); return d; }

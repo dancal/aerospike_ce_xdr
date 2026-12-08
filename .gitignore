@@ -13,3 +13,5 @@ __pycache__/
 *.pyc
 # raw research notes (summarised in reports/)
 research_notes/
+# generated test-bed certificates (tools/gen_certs.sh)
+config/tls/

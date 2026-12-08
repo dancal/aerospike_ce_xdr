@@ -29,6 +29,7 @@ constexpr uint8_t FIELD_DIGEST = 4;
 constexpr uint8_t FIELD_XDR_CMD = 250;
 constexpr uint8_t FIELD_XDR_VOID_TIME = 251;
 
+constexpr uint8_t PROTO_TYPE_INFO = 1;
 constexpr uint8_t PROTO_TYPE_AS_MSG = 3;
 constexpr uint8_t PROTO_TYPE_INTERNAL_XDR = 5;
 
@@ -43,6 +44,8 @@ constexpr uint8_t PARTICLE_NULL = 0;
 constexpr uint8_t PARTICLE_INTEGER = 1;
 
 constexpr uint32_t TTL_DONT_UPDATE = 0xFFFFFFFE;
+
+constexpr uint8_t XDR_WRITE_F_DELTA = 0x01; // field 251 flags
 
 constexpr int AS_OK = 0;
 constexpr int AS_ERR_NOT_FOUND = 2;
@@ -92,6 +95,11 @@ struct RecMeta {
 	uint32_t void_time = 0;
 	uint16_t gen = 0;
 	uint8_t flags = 0; // bit0 - bin cemetery, bit1 - last write was XDR
+	// Shipped with only the bins changed since the peer's LST: the receiver
+	// refuses it (AS_ERR_NOT_FOUND) if it has no such record - then the
+	// sender ships the full state.
+	bool delta = false;
+	uint64_t upto = 0; // sender only: newest bin stamp of the state read
 	std::string set;
 	std::string key; // particle type byte + value, empty if not stored
 	std::vector<BinMeta> bins;
@@ -187,7 +195,13 @@ public:
 	// Returns false on transport / server error; found false if no record.
 	bool get_ints(const Digest& d, IntBins& bins, bool& found);
 
+	// Info commands ("a\nb\n") - name -> value.
+	bool info(const std::vector<std::string>& names,
+			std::vector<std::pair<std::string, std::string>>& out);
+
 	const std::string& ns() const { return ns_; }
+	const std::string& host() const { return host_; }
+	int port() const { return port_; }
 
 private:
 	bool control(uint8_t cmd, const std::string& args, std::string& resp);

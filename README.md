@@ -4,7 +4,8 @@ Aerospike Community Edition(8.1.2.5)에 **양방향(active-active) XDR**을 붙�
 
 - **구성**: 서버에는 최소 패치만 넣는다. 실제 전송은 노드마다 붙는 데몬 **`aerospike-ce-xdr`(C++17)**가 맡는다. 서버 패치만으로는 복제되지 않으므로 **두 가지 모두 필요하다**.
 - **충돌 해결**: bin 단위 LWW(last-writer-wins). 삭제는 tombstone으로 전파한다.
-- **클러스터**: DC당 N대(예: 6대)를 지원하며, 노드마다 데몬 1개를 둔다.
+- **클러스터**: DC당 N대(예: 6대)를 지원하며, 노드마다 데몬 1개를 둔다. 받은 쓰기는 **파티션 master 노드에 직접** 적용한다(proxy 없음).
+- **WAN(바다 건너 IDC)**: 데몬 사이 링크는 **TLS 1.3 + DC 쌍별 사전 공유 키(PSK)**(인증서 불필요, 원하면 인증서도 가능), **zstd 압축**, **변경된 bin만 보내는 delta**, varint 패킹, peer당 **다중 스트림**과 깊은 파이프라이닝을 쓴다(3.3절).
 - **모니터링**: 각 데몬이 `:9146/metrics`를 열고, Prometheus가 수집(pull)한다.
 - **배포**: 배포판별 deb/rpm 패키지 두 개(`aerospike-ce-xdr-server`, `aerospike-ce-xdr`)를 GitHub Release로 낸다(8장). 버전은 CE 버전 하나(`VERSION`)다.
 
@@ -12,7 +13,7 @@ Aerospike Community Edition(8.1.2.5)에 **양방향(active-active) XDR**을 붙�
         DC1 (src-id 1)                                   DC2 (src-id 2)
  ┌──────────────────────────────┐               ┌──────────────────────────────┐
  │ node 1                       │               │                       node 1 │
- │  asd ◀─loopback─▶ ce-xdr  ◀──┼── TCP :3100 ──┼──▶ ce-xdr ◀─loopback─▶ asd   │
+ │  asd ◀─loopback─▶ ce-xdr  ◀──┼─ TLS  :3100 ──┼──▶ ce-xdr ◀─loopback─▶ asd   │
  │ node 2                       │               │                       node 2 │
  │  asd ◀─loopback─▶ ce-xdr  ◀──┼───────────────┼──▶ ce-xdr ◀─loopback─▶ asd   │
  │ ... node N (same)            │               │            (same) node N ... │
@@ -59,6 +60,8 @@ Aerospike Community Edition(8.1.2.5)에 **양방향(active-active) XDR**을 붙�
 ./build_server.sh
 
 # 2) 데몬/테스트 이미지 빌드 + 기동 (호스트 포트는 하나도 열지 않음)
+tools/gen_test_keys.sh          # 테스트 베드 peer 링크 비밀 → config/tls/ (최초 1회, git 제외)
+                                #   단일 베드: 사전 공유 키(PSK), 클러스터 베드: 인증서
 docker compose build
 docker compose up -d
 
@@ -76,10 +79,12 @@ docker compose -f docker-compose.cluster.yml --profile test run --rm tests   # �
 ./run_performance.sh --quick    # 짧게 (~3분)
 ./run_performance.sh --full     # 60초 부하 + 링 overflow 단절 시나리오 (~9분)
 ./run_performance.sh --long-outage 4   # 장시간 단절 압축 테스트 (~5분, 5.1절)
+./run_performance.sh --scenarios ocean # 대양 횡단 링크(RTT 250ms, 손실 0.5%, 200Mbit/s) (5.2절)
 
 # 상태 조회 / 일시정지(링크 단절 모사)
-docker run --rm --network aerospike-ce-xdr-net --entrypoint /usr/bin/aerospike-ce-xdr aerospike-ce-xdr-daemon:latest --stats server-dc1:3100
-docker run --rm --network aerospike-ce-xdr-net --entrypoint /usr/bin/aerospike-ce-xdr aerospike-ce-xdr-daemon:latest --pause server-dc1:3100 on|off
+# (관리 포트 admin-listen :3101 — TLS를 켜면 peer 포트 3100은 관리 요청을 받지 않는다)
+docker run --rm --network aerospike-ce-xdr-net --entrypoint /usr/bin/aerospike-ce-xdr aerospike-ce-xdr-daemon:latest --stats server-dc1:3101
+docker run --rm --network aerospike-ce-xdr-net --entrypoint /usr/bin/aerospike-ce-xdr aerospike-ce-xdr-daemon:latest --pause server-dc1:3101 on|off
 
 # 레코드 메타 확인 (해당 노드의 네트워크 네임스페이스에서 실행해야 함 — loopback 전용)
 docker run --rm --network container:aerospike-ce-xdr-server-dc1 -v $PWD/tools:/t aerospike-ce-xdr-tests:latest \
@@ -97,6 +102,7 @@ docker compose down            # 정리 (memory 엔진이라 데이터도 사라
 | 데몬 컨테이너 (서비스) | `aerospike-ce-xdr-daemon-dc1/2` (`daemon-dc1/2`) |
 | 데몬 바이너리 / 설정 | `/usr/bin/aerospike-ce-xdr` / `/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf` |
 | 이미지 | `aerospike-ce-xdr-{server,daemon,tests,builder,nettools}:latest`, 패키지 빌더 `aerospike-ce-xdr-pkg-builder:<distro>` |
+| peer 링크 키·인증서 (테스트 베드) | `config/tls/` (`tools/gen_test_keys.sh`가 생성, git 제외) → 데몬 `/etc/aerospike-ce-xdr/tls`, 테스트 `/tls` |
 | 서버 내부 | 예약 set `_ce_xdr`(checkpoint, 클러스터 공유 메타), 환경 변수 `CE_XDR_RING_ENTRIES`·`CE_XDR_SCAN_MAX`, 예약 bin `__xdr_floor__` |
 | 클러스터 베드 | 프로젝트·네트워크 `aerospike-ce-xdr-cluster(-net)`, 컨테이너 `aerospike-ce-xdr-cluster-{server,daemon}-dc{1,2}-n{1..3}`, `aerospike-ce-xdr-cluster-prometheus` |
 
@@ -115,8 +121,8 @@ docker compose down            # 정리 (memory 엔진이라 데이터도 사라
   - bin 단위 LWW와 tombstone
   - safe-LUT 기반 tomb raider
 - **데몬**:
-  - shipper: 링 → READ_META → BATCH(파이프라이닝)
-  - receiver: apply pool로 동시 적용
+  - shipper: 링 → READ_META → BATCH(delta, 파이프라이닝, 다중 스트림, TLS + zstd)
+  - receiver: apply pool로 동시 적용(파티션 master로 직접)
   - publisher: 클러스터 뷰, 진행 기록, safe-LUT
   - metrics: Prometheus `/metrics`
 - **LST와 복구**: LST는 "이보다 이른 변경은 모두 반영됨"이라는 기준선이다. 다음 경우에는 LST 이후를 SCAN해 다시 보낸다.
@@ -159,11 +165,12 @@ namespace test {
 | `dc-name`, `namespace` | 필수 | |
 | `aerospike` | 127.0.0.1:3000 | 로컬 노드(loopback이어야 함) |
 | `listen` | 0.0.0.0:3100 | peer 수신 주소 |
+| `admin-listen` | 127.0.0.1:3101 | STATS/PAUSE 관리 포트(`off`면 끔). TLS가 꺼져 있으면 peer 포트도 관리 요청을 받는다(호환). |
 | `peer <name> <host:port>[,<host:port>...]` | ≥1 | 원격 DC의 aerospike-ce-xdr들 — **원격 클러스터의 모든 노드**를 적는다. 하나에 붙고 실패하면 다음으로 넘어간다. |
 | `lst-margin-ms` | 2000 | 링에 아직 들어오지 않은 쓰기를 감안한 여유 |
 | `pull-interval-ms` / `pull-max` | 20 / 20000 | |
 | `batch-records` | 500 | READ_META와 BATCH 크기(≤2000) |
-| `max-inflight-batches` | 16 | ack 없이 보낼 수 있는 배치 수(파이프라이닝) |
+| `max-inflight-batches` | 64 | peer당 ack 없이 보낼 수 있는 배치 수(파이프라이닝). 대양 횡단은 128~256 |
 | `apply-threads` | 32 | 수신 쪽 apply pool 워커(로컬 연결) 수 |
 | `scan-catchup-min-backlog` | 200000 | 링 backlog가 max(이 값, 레코드 수)를 넘으면 SCAN으로 따라잡는다(0이면 끔) |
 | `heartbeat-ms` / `checkpoint-ms` / `safe-lut-period-ms` | 1000 | |
@@ -177,6 +184,17 @@ namespace test {
 | `departed-safe-grace-ms` | 60000 | 클러스터를 떠난 노드의 LST를 safe-LUT 계산에 이 시간만큼 더 반영한다 |
 | `departed-retain-ms` | 3600000 | 떠난 노드의 LST를 복구 시작점 계산에 반영하고 기록을 남겨 두는 시간. 지나면 기록을 지운다 |
 | `ship-local-bins-only` | false | true면 로컬 출처 bin만 보낸다(대역폭 절약). 다만 원격 출처 bin만 있는 레코드에 대한 touch와, 한쪽에서 만료된 레코드의 복원이 불완전해진다. |
+| `peer-key <dc> <키파일> [<키파일> ...]` | 없음 | 그 DC와 공유하는 키(32바이트, 16진수 64자, `aerospike-ce-xdr --gen-key`). 주면 링크가 TLS 1.3 PSK다(3.3절). 첫 키로 접속하고, 적힌 키는 모두 받는다(키 교체) |
+| `tls-cert` / `tls-key` / `tls-ca` | 없음 | 인증서 방식(선택). 셋 다 주면 `peer-key`가 없는 peer와는 mutual TLS로 붙는다. 하나만 주면 기동 거부 |
+| `tls-min-version` | 1.3 | 인증서 링크만 `1.2`(ECDHE+AEAD 전용)를 허용할 수 있다. PSK는 항상 1.3 |
+| `tls-name <dc> <name>` | DC 이름 | 인증서 방식에서 그 DC 인증서에 있어야 하는 DNS SAN/CN |
+| `peer-allow <cidr>[,...]` | 모두 | 이 대역에서 온 peer 연결만 받는다(선택. 보통은 서버 방화벽으로 한다) |
+| `compression` / `compression-level` | zstd / 3 | `off`면 압축 안 함. 양쪽 모두 켜져 있을 때만 쓴다 |
+| `delta-ship` | true | 원격이 이미 가진 bin은 빼고 바뀐 bin만 보낸다(3.3절) |
+| `peer-streams` | 2 | peer당 병렬 TCP(TLS) 연결 수. 대양 횡단은 4~8 |
+| `tcp-buffer-bytes` | 0 | SO_SNDBUF/SO_RCVBUF(0이면 커널 자동 조정) |
+| `tcp-congestion` | default | 예: `bbr` |
+| `apply-direct` | true | 받은 레코드를 파티션 master 노드에 직접 쓴다. false면 로컬 노드(서버가 proxy) |
 | `log-level` | info | debug / info / warning / error |
 
 ### 3.2 클러스터 운영 (예: DC당 6대)
@@ -195,7 +213,7 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 | 상황 | 처리 |
 |---|---|
 | 평상시 | 각 노드는 **자기가 master로 실행한 쓰기만** 변경 링에 기록하고, 자기 데몬이 보낸다. replica는 기록하지 않으므로 RF와 관계없이 **레코드당 한 번**만 전송된다. 6대면 데몬 6개가 나눠서 보낸다. |
-| 수신 | 원격 데몬 6개가 각자 이 DC의 데몬 하나에 붙는다(node-id로 분산). 받은 쓰기는 로컬 노드에 적용하고, master가 아니면 서버가 master로 proxy한다. |
+| 수신 | 원격 데몬 6개가 각자 이 DC의 데몬 하나에 붙는다(node-id로 분산). 받은 쓰기는 **파티션 master 노드에 직접** 적용한다. 데몬이 1초마다 `peers-clear-std`와 노드별 `replicas:max=1`로 partition map을 갱신한다. master를 모르거나 닿지 않으면 로컬 노드로 보낸다(서버가 proxy). |
 | 진행 공유 | 각 데몬은 `_ce_xdr`의 공유 레코드에 노드별 bin으로 자기 LST를 1초마다 기록한다. **클러스터 LST** = 모든 현재 노드 LST의 최솟값이다. 데몬이 없는 노드가 있으면 클러스터 LST를 모르는 것으로 보고 툼스톤 회수를 멈춘다(ALARM). |
 | 노드 장애 | replica가 즉시 master가 된다. 새 master의 데몬은 **넘겨받은 파티션을 클러스터 LST(죽은 노드의 마지막 기록 포함)부터 스캔해** 보낸다(handoff 복구). 죽은 노드가 보내지 못한 변경은 replica에 있으므로 빠짐없이 전송된다. 스캔이 끝날 때까지 자기 LST를 그 지점에 묶어 둔다. |
 | 마이그레이션(노드 추가 등) | 파티션을 얻은 노드가 같은 handoff 복구를 한다. 파티션을 잃은 노드는 이미 기록한 변경을 계속 보낸다. 레코드가 이미 사라져 못 보낸 것은 `handoff-grace-ms` 동안 LST를 그 아래에 둬서, 새 master의 복구 지점이 그것을 덮도록 한다. |
@@ -208,12 +226,65 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 - `src-id`는 DC 단위다. **같은 DC의 노드는 같은 값, DC끼리는 다른 값**을 쓴다.
 - **RF ≥ 2**. RF 1이면 노드가 죽을 때 아직 보내지 않은 변경도 함께 사라진다.
 - **`node-id`를 고정**한다(`service { node-id ... }`). node-id가 바뀌면 이전 ID의 기록이 `departed-retain-ms`(1시간) 동안 복구 시작점을 낮게 붙잡는다. 정합성 문제는 아니고 스캔이 그만큼 커진다.
-- 데몬 사이 포트 3100은 원격 DC 노드들끼리 서로 열려 있어야 한다. 메트릭 포트 9146은 Prometheus에서만 열면 된다.
+- 데몬 사이 포트 3100은 원격 DC 노드들끼리 서로 열려 있어야 한다. 메트릭 포트 9146은 Prometheus에서만, 관리 포트 3101은 운영망(기본 loopback)에서만 연다.
+- 직접 적용(`apply-direct`)을 위해 각 데몬은 **같은 DC의 다른 노드 서비스 포트(3000)**에 접속할 수 있어야 한다(클라이언트가 접속하는 주소와 같다).
+
+### 3.3 WAN·보안 (바다 건너 IDC 간)
+
+데몬 사이 링크는 인터넷이나 해저 케이블 구간을 지나는 것을 전제로 한다.
+
+**보안**
+
+**기본은 사전 공유 키(PSK)다.** DC 쌍마다 32바이트 키 하나를 양쪽 설정에 두면 끝이다. CA·인증서 발급·만료 관리가 필요 없다. 실행 비용은 인증서 방식과 같다(인증은 연결할 때 한 번이고, 데이터 암호화는 같은 AES-GCM이다).
+
+```bash
+aerospike-ce-xdr --gen-key > /etc/aerospike-ce-xdr/dc1-dc2.key    # 한 번 만들어 두 DC의 모든 노드에 같은 파일
+chown root:aerospike-ce-xdr /etc/aerospike-ce-xdr/dc1-dc2.key && chmod 640 /etc/aerospike-ce-xdr/dc1-dc2.key
+```
+```
+# dc1 노드들                                            # dc2 노드들
+peer     dc2 dc2-n1:3100,dc2-n2:3100                    peer     dc1 dc1-n1:3100,dc1-n2:3100
+peer-key dc2 /etc/aerospike-ce-xdr/dc1-dc2.key          peer-key dc1 /etc/aerospike-ce-xdr/dc1-dc2.key
+```
+
+| 위협 | 대응 |
+|---|---|
+| 도청, 변조 | **TLS 1.3**(PSK + ECDHE, AES-128-GCM 또는 ChaCha20-Poly1305). 키가 나중에 새어도 지난 트래픽은 풀 수 없다(ECDHE). 압축·재협상·세션 티켓은 끈다. |
+| 가짜 DC, 중간자 | 키를 가진 쪽만 핸드셰이크를 마칠 수 있다(양방향). 받는 쪽은 연결을 인증한 키의 DC와 HELLO에서 주장한 DC가 같아야 받는다. 키는 DC 쌍마다 따로라서 다른 쌍의 키로는 사칭할 수 없다. |
+| 설정에 없는 DC | `peer`에 없는 DC의 HELLO는 거부한다. |
+| 스캔, 무차별 접속 | IP 대역 제한은 **서버 방화벽**(nftables/iptables, 클라우드 보안 그룹)에서 3100번을 원격 DC 노드 주소로만 연다. 데몬의 `peer-allow`는 선택 사항이다. 키가 없는 접속은 핸드셰이크에서 끊기고 `inbound_rejected_total{reason="tls"}`로 센다(`CeXdrConnectionsRejected` 알림). |
+| 관리 명령 노출 | STATS/PAUSE는 `admin-listen`(기본 127.0.0.1:3101)으로만 받는다. TLS를 켜면 peer 포트는 관리 요청을 거부한다. |
+| 평문 운영 실수 | 링크가 평문이면 기동 로그에 `PLAINTEXT`로 남고, `peer_link_tls 0`이 되며 `CeXdrPeerLinkInsecure` 알림이 뜬다. |
+
+**키 교체(무중단)**: 새 키 파일을 만든 뒤 두 DC 모두 ① `peer-key dc2 old.key new.key`(옛 키로 접속, 둘 다 받음) → ② `peer-key dc2 new.key old.key` → ③ `peer-key dc2 new.key` 순서로 바꾸고 단계마다 데몬을 재시작한다. 각 단계에서 양쪽이 서로의 키를 받아 주므로 링크가 끊기지 않는다. 재시작 중 잠깐 끊겨도 LST부터 이어 보낸다. 키 식별자(HELLO 전에 보내는 값)는 키의 SHA-256 앞 8바이트라 키를 드러내지 않는다.
+
+**감수할 점**: 키를 두 DC가 공유하므로, 한 DC의 키 파일이 새면 그 쌍의 양쪽을 사칭할 수 있다. 인증서 방식이라면 유출된 쪽만 사칭된다. 키 파일 권한(0640), 방화벽, 키 교체로 위험을 줄인다.
+
+**인증서 방식(선택)**: 사내 PKI가 있으면 `tls-cert`/`tls-key`/`tls-ca`(+`tls-name`)로 mutual TLS를 쓴다. `peer-key`가 있는 peer는 키로, 없는 peer는 인증서로 붙는다. 보내는 쪽은 상대 인증서가 CA에 연결되고 그 DC 이름을 DNS SAN/CN으로 가졌는지, 받는 쪽은 HELLO의 DC 이름이 클라이언트 인증서에 있는지 확인한다. `tools/gen_certs.sh <dir> dc1 dc2`로 사설 CA와 DC별 인증서를 만들 수 있다.
+
+**전송량 최소화**
+
+| 단계 | 내용 |
+|---|---|
+| delta | 원격이 이미 가진 bin은 보내지 않는다. 원격은 (a) 클러스터 LST 아래 stamp를 모두 가졌고, (b) 이 데몬이 보내고 ack를 받은 레코드 상태도 가졌다(레코드별 ack 캐시, 클러스터 변화나 원격 데이터 유실 시 무효화). 그 위의 이 DC 출처 bin만 보낸다. 20개 bin 중 1개를 고치면 1개만 간다. |
+| need-full | delta를 받았는데 그 레코드가 원격에 없으면(만료, 유실 등) 서버가 거부하고, 원격은 ack에 digest를 담아 돌려준다. 보내는 쪽은 그 레코드를 전체 상태로 다시 보낸 뒤에야 LST를 올린다. |
+| 패킹 | 프로토콜 v3: varint, 배치 안에서 LUT를 앞 레코드와의 차이로, bin LUT를 레코드 LUT와의 차이로, 정수 값은 zigzag varint로 적는다. 출처가 같은 bin은 src를 생략한다. |
+| 압축 | 연결 방향마다 zstd 스트림 하나(window 8MiB). 프레임마다 flush하므로 지연은 늘지 않고, 앞 배치들에 나온 set/bin 이름·값까지 사전처럼 쓴다. 128B 미만 프레임은 압축하지 않는다. |
+
+**지연이 긴 링크(RTT 150~300ms)**
+
+- 처리량 ≈ 창 크기 ÷ RTT다. 창은 `peer-streams × max-inflight-batches × batch-records`다. 대양 횡단 권장값은 `peer-streams 4~8`, `max-inflight-batches 128~256`이다.
+- 패킷 손실이 있는 장거리 링크에서는 BBR이 CUBIC보다 훨씬 낫다. `modprobe tcp_bbr` 후 `tcp-congestion bbr`(또는 sysctl `net.ipv4.tcp_congestion_control=bbr`)를 쓴다. 커널 창 한도도 올린다: `net.core.rmem_max`/`wmem_max`=64MiB, `net.ipv4.tcp_rmem`/`tcp_wmem`의 max=64MiB.
+- 스트림 하나가 끊기면 링크 전체를 다시 붙이고 LST 이후를 다시 보낸다(LWW라 중복은 무해하다). heartbeat는 첫 스트림으로만 오간다.
+
+**업그레이드(v2 → v3 프로토콜)**: 받는 쪽은 v2와 v3를 모두 받는다. 보내는 쪽은 v3만 쓴다. DC를 하나씩 올리면, 먼저 올린 DC에서 아직 안 올린 DC로 가는 방향은 상대가 올라올 때까지 멈췄다가 LST부터 따라잡는다(유실 없음). TLS는 양쪽을 같이 켜야 한다. 한쪽만 켜면 그 사이 링크는 붙지 않는다.
 
 ## 4. 테스트 결과
 
-- 단일 노드 베드: `docker compose --profile test run --rm tests` 결과 **33 passed**(약 130초)다. 클러스터 전용 테스트는 건너뛴다.
-- 클러스터 베드: `docker compose -f docker-compose.cluster.yml --profile test run --rm tests` 결과 **37 passed**다. 공통 테스트 29개와 클러스터 전용 8개를 3노드 RF 2에서 실행하고, 단일 노드 전용 3개는 건너뛴다.
+두 베드 모두 peer 링크를 **TLS 1.3 + zstd + 스트림 2개 + delta**로 돌린다. 단일 노드 베드는 **사전 공유 키**(키 2개, 교체 경로 포함), 클러스터 베드는 **인증서** 방식이다(`config/*/aerospike-ce-xdr.conf`).
+
+- 단일 노드 베드: `docker compose --profile test run --rm tests` 결과 **44 passed**(약 135초)다. 클러스터 전용 테스트는 건너뛴다.
+- 클러스터 베드: `docker compose -f docker-compose.cluster.yml --profile test run --rm tests` 결과 **49 passed**(약 110초)다. 공통 테스트 40개와 클러스터 전용 9개를 3노드 RF 2에서 실행하고, 단일 노드 전용 3개는 건너뛴다. 받은 레코드의 약 2/3가 다른 노드(master)에 직접 쓰였다(`apply_route_total`).
 
 | 파일 | 검증 내용 |
 |---|---|
@@ -221,6 +292,7 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 | `test_conflicts.py` | 단절 중 서로 다른 bin 동시 수정 → 둘 다 보존, 같은 bin → 최신 값, 양쪽 동시 생성, 삭제 전파, 삭제→더 늦은 갱신 보존, 갱신→더 늦은 삭제 승리, **오래된 쓰기로 인한 부활 없음**, 재생성, replace, replace와 동시 갱신, bin 삭제 경합, TTL과 touch 전파, 만료 |
 | `test_convergence.py` | 양쪽 1,500건씩 무작위 put / bin 삭제 / remove / replace를 동시에 수행(단절 포함 시나리오 포함) → 두 DC 전체 덤프가 일치 |
 | `test_ttl_outage.py` | 원격 출처 레코드에 대한 touch 전파, **한쪽에서 만료되는 동안 다른 쪽이 갱신 → 전체 bin 복원**, 양쪽 만료 → 계속 없음, **TTL 단축 전파**, 단절 중 bin 갱신 vs 더 늦은 touch → 더 늦은 TTL 승리 |
+| `test_wan.py` | 링크가 TLS·압축·스트림 2개인지, **평문 접속 거부**. PSK 베드: 정상 PSK 핸드셰이크(TLSv1.3), **교체용 두 번째 키도 수락**, **틀린 키·모르는 키 식별자 거부**, **키를 다른 DC 이름으로 쓰면 거부**, 인증서 클라이언트 거부. 인증서 베드: **모르는 CA 거부**, **서버 인증서 이름 검증**, **DC1 인증서로 DC2 사칭 거부**, 설정에 없는 DC 거부, 정상 핸드셰이크. 공통: **20개 bin 중 1개를 30번 고치면 bin 30개만 전송(delta)**, **한쪽에서 만료된 레코드에 delta → need-full → 전체 복원**, 압축으로 바이트 3배 이상 절감, partition map 4096, (클러스터) **master 직접 적용** |
 | `test_zz_faults.py` | safe-LUT 이후 tomb raider 회수(양쪽), **데몬 중지 중 500건 쓰기와 삭제 → checkpoint 기반 복구**, **DC2 서버 재시작(데이터 유실) → DC1이 DC2 출처 bin까지 포함해 전량 복원** |
 | `test_zz_cluster.py` (클러스터) | 노드별 master 합계 4096, **RF 2에서도 레코드당 한 번만 전송**(모든 노드가 자기 몫을 보냄), **노드 하나가 멈추면 모든 노드의 safe-LUT가 그 노드의 진행 아래에 머묾**(툼스톤 보존) → 재개 후 진행, **master 노드가 아직 보내지 않은 변경을 가진 채 죽음 → replica들이 넘겨받아 전송(handoff 복구, 스캔 이어받기 포함)**, 원격 노드 재시작은 전량 재전송이 아님(클러스터 epoch 유지), 부하 중 노드 재시작 후 두 DC 일치, `/metrics` 형식과 값, **Prometheus 수집과 알림 규칙 평가** |
 | `test_zz_partition.py` (slow) | **실제 75초 네트워크 단절**(iptables blackhole, 양방향): 단절 중 양쪽이 각각 약 3.3만 건의 쓰기, bin 삭제, 삭제, replace를 같은 키들에 수행한다. 감지 10초, ALARM(lag > 60초), 복구 후 **1초 안에 두 DC 완전 일치**, lag 정상화까지 확인한다. |
@@ -317,6 +389,31 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 - 상대 DC를 **영구히 잃으면**, 새 DC를 붙여 전량 재동기화(remote epoch 변경 → `resync_all`)가 끝날 때까지 tombstone이 회수되지 않는다. peer는 최소 1개가 있어야 한다.
 - **카운터와 CDT**는 단절이 길수록 손실이 커진다. 6장을 참고한다.
 
+### 5.2 WAN 링크 개선 효과와 대양 횡단 (2026-12-07, 30초 부하, 100B 값)
+
+같은 호스트와 같은 시나리오에서 v2 프로토콜(평문, 연결 1개, 전체 레코드 전송)과 v3(TLS 1.3 인증서 방식, zstd, 스트림 2개, delta, 파이프라인 64)를 비교했다.
+
+| 시나리오 | 지표 | v2 (14:20 실행) | v3 |
+|---|---|---|---|
+| oneway (지연 없음, 최대 속도) | 최대 전송 속도 | 17.1만 rec/s | **36.8만 rec/s** |
+| | lag p50 / p99 | 3,192 / 3,639 ms | **47 / 824 ms** |
+| | 부하 종료 후 drain | 1.84 s | **0.81 s** |
+| wan (RTT 50ms, 최대 속도) | 최대 전송 속도 | 5.2만 rec/s | **13.3만 rec/s** |
+| | lag p50 / p99 | 12,905 / 14,053 ms | **4,811 / 5,905 ms** |
+| | drain | 7.11 s | **2.26 s** |
+| 전송 바이트(레코드당, TLS 레코드 제외) | | 측정 안 함 | **24.8 B** (압축 전 157 B, zstd 6.3배) |
+
+**ocean** 시나리오(`--scenarios ocean`)는 대양 횡단 링크를 흉내 낸다. 방향마다 RTT 250ms, 패킷 손실 0.5%, 200Mbit/s 상한(tc netem)을 걸고 양쪽 DC가 각각 초당 5,000건을 같은 키 공간에 쓴다.
+
+| 결과 | 값 |
+|---|---|
+| 수렴 | 일치(189,685건), 부하 종료 후 drain 0.97 s |
+| lag DC1→DC2 p50 / p99 / max | 750 / 1,451 / 1,629 ms |
+| lag DC2→DC1 p50 / p99 / max | 993 / 2,147 / 2,402 ms |
+| 레코드당 전송 바이트 | 23.6 B(zstd 6.8배) |
+
+lag에는 RTT 250ms와 `lst-margin-ms`·pull 주기 등 파이프라인 고정 지연이 들어 있다. 더 많은 쓰기를 대양 너머로 보내려면 3.3절의 `peer-streams`, `max-inflight-batches`, BBR을 쓴다.
+
 ## 6. 알려진 한계 / 다음 과제
 
 - **카운터와 CDT의 동시 연산**은 LWW라 한쪽 결과만 남는다. 예: 양쪽에서 동시에 `increment`하면 하나는 사라진다. CRDT 카운터는 미구현이다.
@@ -324,13 +421,13 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 - **batch 삭제와 내부 삭제**는 XDR ns에서 FORBIDDEN이다. 클라이언트의 단건 delete는 지원한다.
 - **truncate와 eviction은 전파하지 않는다.** XDR ns에서 eviction은 기동 단계에서 거부한다.
 - **검증 범위**: 2-DC다. 각 DC는 단일 노드 또는 3노드 클러스터(RF 2)였고, memory 엔진을 썼다. 6대도 구조는 같지만 이 저장소에서 6대로 테스트하지는 않았다. 3개 이상 DC(peer 여러 개)는 코드상 지원하지만 테스트하지 않았다.
-- **수신 측 proxy**: 받은 쓰기를 로컬 노드에 보내므로, master가 아닌 레코드는 노드 간 proxy를 한 번 거친다(6대면 약 5/6). partition map을 보고 master로 바로 보내는 최적화는 다음 과제다.
 - **Strong Consistency 모드**는 대상이 아니다(AP 네임스페이스 전제).
 - **링(기본 4M 엔트리, 메모리)**: overflow나 재시작 시 LST 기반 SCAN으로 메운다.
   - SCAN 응답은 파티션당 20만 건이 상한이다. 넘는 파티션은 마지막 digest부터 이어서 스캔하므로 파티션 크기에 제한은 없다.
   - SCAN은 레코드 LUT로 거르므로 ns 인덱스 전체를 훑는다. 수억 건 규모에서는 catch-up 스캔 비용을 따로 검증해야 한다.
-- **WAN 전송 상한**: 하나의 TCP 연결에 RTT 50ms를 걸면 SCAN 모드에서 약 4~5만 rec/s가 한계였다. 그보다 많이 쓰면 지연이 길어진다(수렴은 한다). 더 필요하면 peer당 다중 스트림을 고려한다.
-- **보안**: 데몬 사이 통신에 TLS와 인증이 없다. 내부망에서만 써야 한다.
+- **WAN 전송 상한**: 창 크기(`peer-streams × max-inflight-batches × batch-records`) ÷ RTT를 넘지 못한다. 대양 횡단은 3.3절 권장값을 쓴다.
+- **delta의 전제**: 각 DC는 자기 출처 bin을 다른 모든 DC에 직접 보낸다(full mesh). A→B→C처럼 중계하는 구성은 지원하지 않는다.
+- **키·인증서 폐기**: 새어 나간 키는 위의 교체 절차로 바꾼다. 인증서 방식의 CRL/OCSP는 확인하지 않는다(CA를 바꾼다).
 - **시계**: DC 간 시계 오차가 크면 "최신"의 정의가 그만큼 흔들린다.
   - 로컬 쓰기는 기존 bin LUT가 현재 시각보다 60초 넘게 앞서 있으면 거부된다(skew 상한).
   - NTP 동기화가 전제다.
@@ -342,7 +439,7 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 | 파일 | 내용 |
 |---|---|
 | `monitoring/prometheus.yml` | scrape 설정 예시. DC마다 모든 노드를 대상으로 적는다(6대 × 2 DC = 12 대상). |
-| `monitoring/alerts.yml` | 알림 규칙 12개. `promtool check rules`로 검증했다. |
+| `monitoring/alerts.yml` | 알림 규칙 14개. `promtool check rules`로 검증했다. |
 | `monitoring/grafana-dashboard.json` | Grafana 대시보드(패널 16개, DC 변수). Grafana에서 Import하면 된다. |
 | `docker-compose.cluster.yml` `--profile monitoring` | 클러스터 베드용 Prometheus. 호스트 포트는 열지 않는다. 수집과 규칙 평가는 테스트로 확인한다. |
 
@@ -365,6 +462,11 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 | `peer_errors_total`, `peer_rejected_total` | counter | 링크·전송 실패, 원격이 영구 거부한 레코드 |
 | `peer_ring_backlog{peer}`, `ring_overwritten_total` | gauge / counter | 링에 밀린 양, 덮어쓴 양 |
 | `peer_full_resync{peer}`, `paused`, `up`, `uptime_seconds`, `build_info{version}` | gauge | 상태, 데몬 버전(`aerospike-ce-xdr --version`, `--stats`의 `version`) |
+| `peer_bytes_total{peer,dir=out\|in,kind=wire\|raw}`, `peer_compression_ratio{peer}` | counter / gauge | 링크 바이트(wire = 실제 전송, raw = 압축 전), 압축률 |
+| `peer_delta_records_total`, `peer_need_full_total` | counter | delta로 보낸 레코드, 원격에 없어 전체로 다시 보낸 레코드 |
+| `peer_streams`, `peer_link_tls`, `peer_link_compressed`, `tls_enabled` | gauge | 연결된 스트림 수, 링크의 TLS·압축 여부 |
+| `apply_route_total{route=direct\|local}`, `apply_direct_fallbacks_total`, `router_mapped_partitions` | counter / gauge | 받은 레코드를 master에 직접 쓴 수와 로컬 노드로 보낸 수, master를 아는 파티션 수(4096이어야 함) |
+| `inbound_rejected_total{reason=peer_allow\|tls\|hello}`, `inbound_need_full_total`, `inbound_bytes_total{kind}` | counter | 거부한 연결, need-full로 돌려준 레코드, 수신 바이트 |
 
 **알림 규칙**(`alerts.yml`):
 
@@ -377,6 +479,8 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 | `CeXdrNodeNotReporting` | 진행을 기록하는 노드 수 < 클러스터 크기, 5분 |
 | `CeXdrSafePointStuck` | safe point 1시간 정지, 10분 |
 | `CeXdrHandoffStuck` | 넘겨받은 파티션 미전송, 10분 |
+| `CeXdrPeerLinkInsecure` | 링크가 TLS 없이 10분 |
+| `CeXdrConnectionsRejected` | 10분에 거부한 peer 연결 > 5 (설정 오류나 탐색) |
 | `CeXdrRecordsRejected` | 원격이 레코드를 거부 |
 | `CeXdrShipErrors` | 전송 실패가 계속됨 |
 | `CeXdrInboundRetries` | 수신 적용이 계속 재시도됨 |
@@ -391,7 +495,7 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 
 | 파일 | 내용 |
 |---|---|
-| `VERSION` | 고정한 CE 버전 = 릴리스 버전 = 패키지·데몬 버전 (현재 `8.1.2.5`, 태그 `v8.1.2.5`). 같은 서버 버전에서 XDR만 고쳐 다시 낼 때는 `8.1.2.5-2`처럼 패키지 리비전을 붙인다(없으면 1). |
+| `VERSION` | 고정한 CE 버전 = 릴리스 버전 = 패키지·데몬 버전 (현재 `8.1.2.5-2`, 태그 `v8.1.2.5-2`). 같은 서버 버전에서 XDR만 고쳐 다시 낼 때는 `8.1.2.5-2`처럼 패키지 리비전을 붙인다(없으면 1). |
 | `packaging/server.commit` | 그 버전을 빌드할 upstream 커밋(`36bd2daa`, "Publish CE v8.1.2.5 to master") |
 
 - **최신 CE 확인.** `packaging/update_server.sh`가 upstream `master`의 "Publish CE vX to master" 커밋에서 최신 공개 CE를 찾는다. `--apply`를 주면 `VERSION`과 `server.commit`을 그 버전으로 고정한다. 그다음 `patches/ce-xdr.patch`를 새 버전에 맞추고 테스트를 다시 돌려야 한다.
@@ -399,11 +503,11 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 
 | 패키지 | 내용 | 버전 (deb / rpm) |
 |---|---|---|
-| `aerospike-ce-xdr-server` | 패치된 `asd`와 upstream과 같은 파일 구성(`aerospike.service`, `/etc/aerospike/aerospike.conf`, `/opt/aerospike/...`, `aerospike` 사용자 생성). 예시 `/etc/aerospike/sample/aerospike_ce_xdr.conf`, `/opt/aerospike/doc/ce-xdr.patch` 추가. `aerospike-server-community`를 대체(Provides/Conflicts/Replaces) | `8.1.2.5-1` / `8.1.2.5-1.el9` |
-| `aerospike-ce-xdr` | `/usr/bin/aerospike-ce-xdr`, `aerospike-ce-xdr.service`(DynamicUser, 자동 enable 안 함), conffile `/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf`(필수 3줄을 채우기 전에는 기동 거부), `/usr/share/doc/aerospike-ce-xdr/monitoring/` | `8.1.2.5-1` / `8.1.2.5-1.el9` |
+| `aerospike-ce-xdr-server` | 패치된 `asd`와 upstream과 같은 파일 구성(`aerospike.service`, `/etc/aerospike/aerospike.conf`, `/opt/aerospike/...`, `aerospike` 사용자 생성). 예시 `/etc/aerospike/sample/aerospike_ce_xdr.conf`, `/opt/aerospike/doc/ce-xdr.patch` 추가. `aerospike-server-community`를 대체(Provides/Conflicts/Replaces) | `8.1.2.5-2` / `8.1.2.5-2.el9` |
+| `aerospike-ce-xdr` | `/usr/bin/aerospike-ce-xdr`, `aerospike-ce-xdr.service`(DynamicUser, 자동 enable 안 함), conffile `/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf`(필수 3줄을 채우기 전에는 기동 거부), `/usr/share/doc/aerospike-ce-xdr/monitoring/` | `8.1.2.5-2` / `8.1.2.5-2.el9` |
 
 - `asd --version`과 `asinfo -v build`는 upstream과 똑같이 `8.1.2.5`를 돌려준다(도구 호환, 빌드 SHA는 upstream 커밋).
-- `aerospike-ce-xdr --version`과 메트릭 `build_info{version}`은 패키지 버전 `8.1.2.5-1`을 보여준다.
+- `aerospike-ce-xdr --version`과 메트릭 `build_info{version}`은 패키지 버전 `8.1.2.5-2`을 보여준다.
 - 패키지 이름이 달라서 stock 저장소의 `apt upgrade`/`dnf upgrade`가 패치 서버를 조용히 덮어쓰지 못한다.
 - XDR을 켜지 않은 namespace(`conflict-resolve-writes` 없음)는 stock CE와 똑같이 동작한다.
 - 빌드 텔레메트리(`AEROSPIKE_TELEMETRY`)는 끈다.
@@ -412,8 +516,8 @@ peer dc2 dc2-n1:3100,dc2-n2:3100,dc2-n3:3100,dc2-n4:3100,dc2-n5:3100,dc2-n6:3100
 packaging/build_packages.sh                 # ubuntu24.04 (기본)
 packaging/build_packages.sh all             # ubuntu22.04 ubuntu24.04 debian12 el9
 packaging/smoke_test.sh all                 # 깨끗한 컨테이너에 설치 → 버전 확인 → asd(XDR ns) + 데몬 기동 → /metrics 확인
-# 결과: dist/8.1.2.5/aerospike-ce-xdr-server-8.1.2.5-1-ubuntu24.04-amd64.deb,
-#       dist/8.1.2.5/aerospike-ce-xdr-8.1.2.5-1-ubuntu24.04-amd64.deb, ..., SHA256SUMS
+# 결과: dist/8.1.2.5-2/aerospike-ce-xdr-server-8.1.2.5-2-ubuntu24.04-amd64.deb,
+#       dist/8.1.2.5-2/aerospike-ce-xdr-8.1.2.5-2-ubuntu24.04-amd64.deb, ..., SHA256SUMS
 ```
 
 - 서버는 항상 고정 커밋의 깨끗한 checkout(`temps/pkg-src/`, 최초 1회)에 `patches/ce-xdr.patch`를 적용해 빌드한다. 개발용 `temps/aerospike-server`는 쓰지 않는다.
@@ -429,8 +533,8 @@ git tag v8.1.2.5 && git push origin master v8.1.2.5
 **설치(양쪽 DC의 모든 노드).**
 
 ```bash
-sudo apt install ./aerospike-ce-xdr-server-8.1.2.5-1-ubuntu24.04-amd64.deb ./aerospike-ce-xdr-8.1.2.5-1-ubuntu24.04-amd64.deb
-# el9: sudo dnf install ./aerospike-ce-xdr-server-8.1.2.5-1-el9.x86_64.rpm ./aerospike-ce-xdr-8.1.2.5-1-el9.x86_64.rpm
+sudo apt install ./aerospike-ce-xdr-server-8.1.2.5-2-ubuntu24.04-amd64.deb ./aerospike-ce-xdr-8.1.2.5-2-ubuntu24.04-amd64.deb
+# el9: sudo dnf install ./aerospike-ce-xdr-server-8.1.2.5-2-el9.x86_64.rpm ./aerospike-ce-xdr-8.1.2.5-2-el9.x86_64.rpm
 ```
 
 1. `/etc/aerospike/aerospike.conf`: `xdr { src-id N }`(DC 안에서는 같게, DC마다 다르게)와 복제할 namespace에 `conflict-resolve-writes true`를 넣고 `systemctl restart aerospike`. 링 크기 등 서버 환경 변수는 `/etc/sysconfig/aerospike`에 넣는다.

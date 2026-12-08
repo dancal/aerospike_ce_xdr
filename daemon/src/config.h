@@ -2,8 +2,11 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
+
+#include <sys/socket.h>
 
 #include "util.h"
 
@@ -40,7 +43,7 @@ struct Config {
 	uint64_t stats_log_ms = 10000;
 	uint32_t scan_pids_per_req = 64;
 	bool ship_local_bins_only = false;  // true - only bins this DC originated
-	uint32_t max_inflight_batches = 16; // pipelined, unacknowledged batches
+	uint32_t max_inflight_batches = 64; // pipelined, unacknowledged batches (per peer)
 	uint64_t scan_catchup_min_backlog = 200000; // 0 - never switch to scan
 	int peer_timeout_ms = 10000;        // send/recv on an established link
 	int connect_timeout_ms = 3000;
@@ -60,6 +63,44 @@ struct Config {
 	uint64_t departed_safe_grace_ms = 60000;
 	// ... and still bounds recovery points (and is kept) for this long.
 	uint64_t departed_retain_ms = 3600000;
+
+	// --- peer link (WAN / trans-oceanic) ---
+	// Pre-shared keys (TLS 1.3 PSK + ECDHE, no certificates): per remote DC
+	// the keys of that DC pair (32 bytes each, from key files). The first is
+	// used to connect; all are accepted (rotation).
+	std::map<std::string, std::vector<std::string>> peer_keys;
+	// Certificates (mutual TLS) - for peers without a peer-key.
+	std::string tls_cert;            // PEM chain of this daemon
+	std::string tls_key;             // PEM private key
+	std::string tls_ca;              // PEM CA bundle peers' certificates must chain to
+	std::string tls_min_version = "1.3"; // 1.2 | 1.3
+	// Expected certificate name (DNS SAN / CN) per remote DC; default: the DC name.
+	std::map<std::string, std::string> tls_names;
+	// Inbound connections only from these networks (empty - any).
+	struct Cidr { uint8_t fam = 4; uint8_t addr[16] = {}; int bits = 0; };
+	std::vector<Cidr> peer_allow;
+	// STATS / PAUSE control port (empty host - off). Without TLS the peer port
+	// also answers them (backward compatible); with TLS only this port does.
+	std::string admin_host = "127.0.0.1";
+	int admin_port = 3101;
+	bool compression = true;       // zstd on the peer link (if both ends support it)
+	int compression_level = 3;
+	uint32_t peer_streams = 2;     // parallel connections per peer (4-8 across oceans)
+	int tcp_buffer_bytes = 0;      // SO_SNDBUF / SO_RCVBUF (0 - autotuning)
+	std::string tcp_congestion;    // e.g. bbr ("" - system default)
+	bool delta_ship = true;        // ship only bins changed since the peer's LST
+	bool apply_direct = true;      // apply on the partition's master node (no proxy)
+
+	std::string tls_name_for(const std::string& dc) const {
+		auto it = tls_names.find(dc);
+		return it == tls_names.end() ? dc : it->second;
+	}
+	bool tls_on() const { return ! tls_cert.empty() || ! peer_keys.empty(); }
+	const std::vector<std::string>* keys_for(const std::string& dc) const {
+		auto it = peer_keys.find(dc);
+		return it == peer_keys.end() ? nullptr : &it->second;
+	}
+	bool allowed(const sockaddr* sa) const; // peer-allow check
 };
 
 bool load_config(const std::string& path, Config& cfg, std::string& err);

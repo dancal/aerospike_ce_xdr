@@ -53,14 +53,18 @@ class NetFault:
         for dc in ("dc1", "dc2"):
             self._sh(dc, f"iptables -F {CHAIN} 2>/dev/null || true")
 
-    def set_rtt(self, rtt_ms):
+    def set_rtt(self, rtt_ms, loss_pct=0.0, rate_mbit=0):
+        """netem towards the other DC: RTT (half each way), optional packet
+        loss and bandwidth cap per direction (a trans-oceanic link)."""
         one_way = rtt_ms / 2.0
+        extra = (f" loss {loss_pct}%" if loss_pct else "") + \
+            (f" rate {rate_mbit}mbit" if rate_mbit else "")
         for dc in ("dc1", "dc2"):
             peer = self.ip(self._other(dc))
             self._sh(dc, f"""
                 tc qdisc del dev eth0 root 2>/dev/null || true
                 tc qdisc add dev eth0 root handle 1: prio
-                tc qdisc add dev eth0 parent 1:3 handle 30: netem delay {one_way}ms
+                tc qdisc add dev eth0 parent 1:3 handle 30: netem delay {one_way}ms{extra}
                 tc filter add dev eth0 protocol ip parent 1:0 prio 3 u32 match ip dst {peer}/32 flowid 1:3
             """)
 

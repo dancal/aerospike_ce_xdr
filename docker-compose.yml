@@ -48,6 +48,7 @@ services:
       server-dc1: { condition: service_healthy }
     volumes:
       - ./config/dc1/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   daemon-dc2:
     <<: *daemon
@@ -57,6 +58,7 @@ services:
       server-dc2: { condition: service_healthy }
     volumes:
       - ./config/dc2/aerospike-ce-xdr.conf:/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf:ro
+      - ./config/tls:/etc/aerospike-ce-xdr/tls:ro
 
   tests:
     image: aerospike-ce-xdr-tests:latest
@@ -73,6 +75,7 @@ services:
       COMPOSE_PREFIX: aerospike-ce-xdr
     volumes:
       - ./tests:/tests
+      - ./config/tls:/tls:ro
       # Fault-injection tests restart containers.
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["pytest", "-v", "-p", "no:cacheprovider"]

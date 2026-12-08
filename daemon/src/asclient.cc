@@ -425,10 +425,16 @@ LocalClient::xdr_write(const RecMeta& rec)
 
 	// Void-time + source record LUT: the void-time of the later write wins.
 	// A cemetery's void-time (0) must not make a live destination immortal.
-	if (! rec.cemetery()) {
+	// A delta write is refused if the record is absent here (field flags).
+	if (! rec.cemetery() || rec.delta) {
 		Writer vt;
 		vt.u32be(rec.void_time);
 		vt.u64be(rec.rec_lut);
+
+		if (rec.delta) {
+			vt.u8(XDR_WRITE_F_DELTA);
+		}
+
 		fields.emplace_back(FIELD_XDR_VOID_TIME, vt.b);
 	}
 
@@ -580,6 +586,52 @@ LocalClient::get_ints(const Digest& d, IntBins& bins, bool& found)
 	found = true;
 
 	return r.ok();
+}
+
+bool
+LocalClient::info(const std::vector<std::string>& names,
+		std::vector<std::pair<std::string, std::string>>& out)
+{
+	std::string body;
+
+	for (const auto& n : names) {
+		body += n;
+		body += '\n';
+	}
+
+	uint8_t rtype = 0;
+	std::string resp;
+
+	if (! roundtrip(PROTO_TYPE_INFO, body, rtype, resp) || rtype != PROTO_TYPE_INFO) {
+		close_fd(fd_);
+		return false;
+	}
+
+	out.clear();
+
+	size_t at = 0;
+
+	while (at < resp.size()) {
+		size_t nl = resp.find('\n', at);
+
+		if (nl == std::string::npos) {
+			nl = resp.size();
+		}
+
+		std::string line = resp.substr(at, nl - at);
+		size_t tab = line.find('\t');
+
+		if (tab != std::string::npos) {
+			out.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+		}
+		else if (! line.empty()) {
+			out.emplace_back(line, "");
+		}
+
+		at = nl + 1;
+	}
+
+	return true;
 }
 
 } // namespace cexdr

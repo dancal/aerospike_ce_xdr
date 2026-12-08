@@ -20,6 +20,8 @@
 
 #include "asclient.h"
 #include "config.h"
+#include "router.h"
+#include "transport.h"
 
 namespace cexdr {
 
@@ -74,6 +76,25 @@ struct PeerState {
 	std::atomic<uint64_t> n_ring_gaps{ 0 }; // change ring overflowed under us
 	std::atomic<uint64_t> n_scan_catchups{ 0 }; // backlog -> catch up by scan
 	std::atomic<uint64_t> n_connects{ 0 };
+	std::atomic<uint64_t> n_delta_records{ 0 }; // shipped with changed bins only
+	std::atomic<uint64_t> n_need_full{ 0 };     // ... re-shipped in full (absent at peer)
+	std::atomic<uint32_t> streams{ 0 };         // connected streams
+	std::atomic<bool> link_tls{ false };
+	std::atomic<bool> link_zstd{ false };
+	ByteCounters bytes;                         // outbound link
+
+	// Acked-state cache (shipper thread only): per digest the newest bin
+	// stamp of a shipped state the peer acknowledged - it has every bin this
+	// DC stamped up to there, so a delta needs only newer ones. Direct-mapped,
+	// bounded; invalidated wholesale by a cluster change (another node may
+	// have stamped older bins meanwhile) or peer data loss.
+	struct AckedSlot {
+		Digest d{};
+		uint64_t upto = 0;
+		uint64_t gen = 0;
+	};
+	std::vector<AckedSlot> acked;
+	uint64_t acked_gen = 1;
 
 	uint64_t eff_lst() const;
 };
@@ -86,6 +107,14 @@ struct ReceiverStats {
 	std::atomic<uint64_t> n_failed{ 0 };
 	std::atomic<uint64_t> n_connections{ 0 };
 	std::atomic<uint64_t> n_active{ 0 };
+	std::atomic<uint64_t> n_need_full{ 0 };    // delta records absent here
+	std::atomic<uint64_t> n_direct{ 0 };       // applied on the partition's master
+	std::atomic<uint64_t> n_local{ 0 };        // applied through the local node
+	std::atomic<uint64_t> n_direct_fallback{ 0 };
+	std::atomic<uint64_t> n_rejected_addr{ 0 }; // not in peer-allow
+	std::atomic<uint64_t> n_rejected_tls{ 0 };  // handshake / certificate
+	std::atomic<uint64_t> n_rejected_hello{ 0 };
+	ByteCounters bytes;                         // inbound links
 };
 
 struct ApplyJob {
@@ -94,6 +123,8 @@ struct ApplyJob {
 	std::atomic<size_t> next{ 0 };
 	std::atomic<size_t> done{ 0 };
 	std::atomic<uint32_t> applied{ 0 }, lost{ 0 }, skipped{ 0 }, failed{ 0 };
+	std::mutex nf_lock;
+	std::vector<Digest> need_full;
 
 	void finish();
 	void wait();
@@ -106,13 +137,19 @@ private:
 
 class ApplyPool {
 public:
-	void start(const Config& cfg);
+	void start(const Config& cfg, const Router* router, ReceiverStats* stats);
 	void submit(const std::shared_ptr<ApplyJob>& job);
 	size_t queued();
 
 private:
-	void worker(LocalClient& lc);
-	void apply_one(LocalClient& lc, ApplyJob& job, const RecMeta& rec);
+	struct Worker;
+
+	void worker(Worker& w);
+	void apply_one(Worker& w, ApplyJob& job, const RecMeta& rec);
+
+	const Config* cfg_ = nullptr;
+	const Router* router_ = nullptr;
+	ReceiverStats* stats_ = nullptr;
 
 	std::mutex lock_;
 	std::condition_variable cv_;
@@ -120,9 +157,23 @@ private:
 	std::vector<std::thread> threads_;
 };
 
+// The connections (streams) to one peer. Batches go round-robin; their acks
+// are awaited in send order (each stream acknowledges in order).
+struct Link {
+	std::vector<std::unique_ptr<Conn>> s;
+	size_t rr = 0;
+
+	bool up() const { return ! s.empty(); }
+	Conn& ctl() { return *s[0]; }
+	void close() { s.clear(); rr = 0; }
+};
+
 class Daemon {
 public:
 	explicit Daemon(Config cfg);
+
+	// TLS contexts from the config (before run()).
+	bool init(std::string& err);
 
 	int run(); // blocks until g_stop
 
@@ -133,32 +184,43 @@ private:
 	void shipper_main(PeerState* peer);
 	void receiver_main();
 	void connection_main(int fd, std::string from);
+	void admin_main();
+	void admin_conn(int fd);
 	void publisher_main();
 	void metrics_main();
 
 	// Shipper helpers.
-	bool peer_connect(PeerState* peer, size_t& addr_ix, int& fd,
+	bool peer_connect(PeerState* peer, size_t& addr_ix, Link& link,
 			uint64_t& remote_epoch);
-	bool ship_digests(PeerState* peer, int fd, LocalClient& lc,
-			const std::vector<Digest>& digests, bool all_bins,
+	bool open_stream(PeerState* peer, const PeerAddr& a, bool first,
+			std::unique_ptr<Conn>& out, uint64_t& remote_epoch);
+	// since - ship only the bins this DC stamped at or after it (0 - all).
+	bool ship_digests(PeerState* peer, Link& link, LocalClient& lc,
+			const std::vector<Digest>& digests, bool all_bins, uint64_t since,
 			std::vector<Digest>* missing);
 	struct Inflight {
 		uint64_t id;
+		size_t stream;
 		size_t n_recs;
 		uint64_t n_bins;
+		uint64_t gen; // acked-cache generation when the batch was built
+		std::vector<std::pair<Digest, uint64_t>> upto; // digest, newest bin stamp
 	};
+	uint64_t acked_gen(PeerState* peer) const;
 
-	bool send_batch(PeerState* peer, int fd, const std::vector<RecMeta>& recs,
+	bool send_batch(PeerState* peer, Link& link, const std::vector<RecMeta>& recs,
 			std::deque<Inflight>& inflight);
-	bool wait_ack(PeerState* peer, int fd, std::deque<Inflight>& inflight);
-	bool recover(PeerState* peer, int fd, LocalClient& lc, uint64_t& seq,
+	bool wait_ack(PeerState* peer, Link& link, std::deque<Inflight>& inflight,
+			std::vector<Digest>& need_full);
+	bool recover(PeerState* peer, Link& link, LocalClient& lc, uint64_t& seq,
 			uint64_t& epoch, bool& need_recovery);
-	bool scan_ship(PeerState* peer, int fd, LocalClient& lc,
+	bool scan_ship(PeerState* peer, Link& link, LocalClient& lc,
 			const std::vector<bool>* pids, uint64_t since, bool all_bins,
 			uint64_t& n_digests, bool& need_recovery);
-	bool recover_gain(PeerState* peer, int fd, LocalClient& lc,
+	bool recover_gain(PeerState* peer, Link& link, LocalClient& lc,
 			bool& need_recovery);
-	bool heartbeat(PeerState* peer, int fd, uint64_t& remote_epoch);
+	bool heartbeat(PeerState* peer, Link& link, uint64_t& remote_epoch);
+	uint64_t delta_since(PeerState* peer) const;
 	void handle_remote_epoch(PeerState* peer, uint64_t epoch, bool& need_recovery);
 
 	// Cluster metadata (_ce_xdr records).
@@ -180,6 +242,9 @@ private:
 	std::vector<std::unique_ptr<PeerState>> peers_;
 	ReceiverStats rstats_;
 	ApplyPool apply_pool_;
+	Router router_;
+	Tls tls_;
+	NetOpts net_;
 	std::atomic<bool> paused_{ false };
 	std::atomic<uint8_t> local_src_{ 0 };
 	std::atomic<uint64_t> local_epoch_{ 0 };

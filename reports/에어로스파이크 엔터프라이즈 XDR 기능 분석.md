@@ -382,25 +382,24 @@ EE에서 generation은 **DC마다 독립**이다. XDR write와 로컬 write가 �
 | 데몬 이름 | `asxdrd` | `aerospike-ce-xdr` | 사용자 결정 |
 | 변경 ring | (ns, pid)별, prole에도 유지, `lost_upto_lut ≤ LST`이면 인계 후에도 ring 신뢰 | **namespace당 1개, master 쓰기만** 기록 | 인계 판정 상태 머신 대신 "새 master가 클러스터 floor부터 masters-only SCAN"으로 단순화했다. 정확성은 SCAN이 보장하고, 인계 중에는 LST를 묶어 둔다(hold). |
 | 파티션 소유권 | `replicas` info 폴링 | 서버 명령 `CLUSTER`(master 비트맵, succession, 클러스터 키) | info 파싱 없이 한 번에 얻는다. |
-| 수신 적용 | 데몬이 클러스터를 tend해서 master로 직송 | 로컬 노드에 XDR write, 서버가 master로 proxy | 구현이 단순하다. 대가로 proxy 홉이 한 번 생긴다(README 6장). |
+| 수신 적용 | 데몬이 클러스터를 tend해서 master로 직송 | 계획대로 master 직송(router: `peers-clear-std` + 노드별 `replicas:max=1`, 1초). master를 모르면 로컬 노드가 proxy | v1은 로컬 노드 경유였다. 6대면 약 5/6이 proxy 홉을 더 거쳐서 바꿨다(DESIGN 8.7). |
 | 원격 데이터 유실 감지 | — | 클러스터 epoch(`_ce_xdr`의 create-only 무작위 값) | 노드 epoch을 쓰면 원격 노드 하나가 재시작할 때마다 전량 재전송이 일어났다. |
 | 떠난 노드 | — | `departed-safe-grace-ms`(60초) 동안 safe point에, `departed-retain-ms`(1시간) 동안 복구 floor에 반영 | 노드 제거와 node-id 변경에서 safe point가 영원히 멈추지 않게 하면서, 그 노드가 못 보낸 변경은 덮는다. |
 | XDR 적용 LUT | `max(now, lut+1, max incoming lut)` | `max(old_lut, max bin stamp, 원본 rec-lut)`(도착 시각을 쓰지 않음) | 클러스터 시험에서 TTL LWW 비교가 전송 지연에 좌우되는 문제를 발견했다. |
-| WAN 계층 | mTLS 1.3, zstd, 다중 스트림, credit 흐름 제어 | 평문 TCP 하나 + 파이프라이닝(`max-inflight-batches`) + 동시 적용 | v1 범위에서 뺐다. TLS와 압축은 남은 과제다(README 6장). |
-| 운영 API | rewind, DC add/remove, `dc-state`(HTTP/gRPC) | `--stats`, `--pause`, Prometheus `/metrics`, 알림 규칙 12개, Grafana | rewind와 동적 DC 변경은 미구현이다. |
+| WAN 계층 | mTLS 1.3, zstd, 다중 스트림, credit 흐름 제어 | TLS 1.3 — DC 쌍별 사전 공유 키(PSK + ECDHE) 기본, 인증서 방식 선택(인증한 키·인증서를 HELLO의 DC와 결합), 관리 포트 분리, IP 제한은 서버 방화벽, 연결별 zstd 스트림, `peer-streams` 다중 스트림 + 전역 FIFO ack, 프로토콜 v3(varint), **delta**(LST + ack 캐시, 없는 레코드는 need-full로 전체 재전송) | 바다 건너 IDC 간 운용 요구로 추가했다(DESIGN 8장). 흐름 제어는 `max-inflight-batches` 창으로 대신한다. |
+| 운영 API | rewind, DC add/remove, `dc-state`(HTTP/gRPC) | `--stats`, `--pause`(관리 포트), Prometheus `/metrics`, 알림 규칙 14개, Grafana | rewind와 동적 DC 변경은 미구현이다. |
 | 메트릭 이름 | EE와 같은 이름 | `aerospike_ce_xdr_*`(라벨 dc/namespace/node/peer) | EE 지표와 의미가 다르다(클러스터 LST, handoff 등). 섞이지 않게 접두사를 분리했다. |
 | 배포 | — | deb/rpm 패키지(`aerospike-ce-xdr-server`가 stock을 대체), GitHub Release 자동화. 버전은 CE 버전 하나 | 사용자 요구 |
 
 ### D3. 아직 하지 않은 것 (Part C 대비)
 
 - SSD tomb raider(cenotaph)와 SSD cold start 부활 시험
-- 데몬 간 TLS와 압축
 - rewind와 동적 DC 추가·제거
 - set/bin/expression 필터
 - truncate 전달
 - batch 적용
 - CRDT 카운터
-- 수신 측 master 직송
+- 인증서 방식의 폐기 확인(CRL/OCSP)
 - 3개 이상 DC 시험
 - 6대 이상 클러스터 시험
 

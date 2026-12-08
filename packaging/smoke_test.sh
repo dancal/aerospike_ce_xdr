@@ -53,6 +53,8 @@ for t in "${targets[@]}"; do
     test -f /etc/aerospike/sample/aerospike_ce_xdr.conf
     test -f /usr/lib/systemd/system/aerospike-ce-xdr.service
     id aerospike >/dev/null
+    getent group aerospike-ce-xdr >/dev/null   # TLS key group
+    aerospike-ce-xdr --gen-key | grep -Eqx "[0-9a-f]{64}"
 
     # The shipped template refuses to start until configured.
     if aerospike-ce-xdr --config /etc/aerospike-ce-xdr/aerospike-ce-xdr.conf 2>/tmp/e; then

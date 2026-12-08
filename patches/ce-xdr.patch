@@ -1,9 +1,9 @@
 diff --git a/as/include/base/xdr_ext.h b/as/include/base/xdr_ext.h
 new file mode 100644
-index 00000000..885b20f3
+index 00000000..70d2adb3
 --- /dev/null
 +++ b/as/include/base/xdr_ext.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,145 @@
 +/*
 + * xdr_ext.h
 + *
@@ -57,8 +57,15 @@ index 00000000..885b20f3
 +
 +// Custom as_msg field carrying the type-5 command payload.
 +#define AS_MSG_FIELD_TYPE_XDR_CMD 250
-+// Custom as_msg field carrying the source void-time (XDR writes only).
++// Custom as_msg field carrying the source void-time (XDR writes only):
++//   be32 void-time [+ be64 source record LUT [+ u8 flags]]
 +#define AS_MSG_FIELD_TYPE_XDR_VOID_TIME 251
++
++// Field 251 flags.
++//   DELTA - the write carries only the bins changed since the peer's LST, so
++//   it is refused (AS_ERR_NOT_FOUND) if the record does not exist here (never
++//   arrived, expired, ...) - the daemon then ships the full record state.
++#define XDR_WRITE_F_DELTA 0x01
 +
 +// Type-5 commands.
 +#define XDR_CMD_PULL 1
@@ -135,6 +142,8 @@ index 00000000..885b20f3
 +	uint64_t old_lut;
 +	uint32_t old_void_time;
 +	bool old_live;
++	bool absent; // no record before this write (new or expired)
++	bool delta;  // XDR write flagged XDR_WRITE_F_DELTA
 +	bool is_xdr;
 +	bool enabled;
 +} xdr_ext_write_ctx;
@@ -1717,7 +1726,7 @@ index 24e299eb..ee248b07 100644
  	uint16_t old_generation = r->generation; // includes regime!
  	uint32_t old_void_time = r->void_time;
 diff --git a/as/src/transaction/rw_utils_ce.c b/as/src/transaction/rw_utils_ce.c
-index c9eea9b9..0f205337 100644
+index c9eea9b9..7bba7667 100644
 --- a/as/src/transaction/rw_utils_ce.c
 +++ b/as/src/transaction/rw_utils_ce.c
 @@ -29,6 +29,10 @@
@@ -1825,24 +1834,39 @@ index c9eea9b9..0f205337 100644
  }
  
  bool
-@@ -137,8 +198,15 @@ void
+@@ -137,8 +198,30 @@ void
  prepare_bin_metadata(const as_transaction* tr, as_storage_rd* rd)
  {
  	as_record* r = rd->r;
 +	bool enabled = xdr_ext_ns_enabled(rd->ns);
- 
--	rd->bin_luts = false; // no usage with independent LUTs yet
++
 +	g_xdr_wctx.enabled = enabled;
 +	g_xdr_wctx.is_xdr = tr->msgp != NULL && as_transaction_is_xdr(tr);
 +	g_xdr_wctx.old_lut = r->last_update_time;
 +	g_xdr_wctx.old_void_time = r->void_time;
 +	g_xdr_wctx.old_live = r->generation != 0 && as_record_is_live(r);
++	// A new record, or an expired one rescued for this write, has generation 0
++	// (a bin cemetery keeps its generation).
++	g_xdr_wctx.absent = r->generation == 0;
++	g_xdr_wctx.delta = false;
 +
++	if (g_xdr_wctx.is_xdr) {
++		as_msg_field* f = as_msg_field_get(&tr->msgp->msg,
++				AS_MSG_FIELD_TYPE_XDR_VOID_TIME);
++
++		if (f != NULL && as_msg_field_get_value_sz(f) ==
++				sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint8_t)) {
++			g_xdr_wctx.delta = (f->data[sizeof(uint32_t) + sizeof(uint64_t)] &
++					XDR_WRITE_F_DELTA) != 0;
++		}
++	}
+ 
+-	rd->bin_luts = false; // no usage with independent LUTs yet
 +	rd->bin_luts = enabled;
  
  	if (rd->bin_luts) {
  		for (uint32_t i = 0; i < rd->n_bins; i++) {
-@@ -150,12 +218,23 @@ prepare_bin_metadata(const as_transaction* tr, as_storage_rd* rd)
+@@ -150,12 +233,23 @@ prepare_bin_metadata(const as_transaction* tr, as_storage_rd* rd)
  			}
  		}
  
@@ -1866,7 +1890,7 @@ index c9eea9b9..0f205337 100644
  	}
  }
  
-@@ -165,70 +244,276 @@ unwind_index_metadata(const as_record* old_r, as_record* r)
+@@ -165,70 +259,283 @@ unwind_index_metadata(const as_record* old_r, as_record* r)
  	r->void_time = old_r->void_time;
  	r->last_update_time = old_r->last_update_time;
  	r->generation = old_r->generation;
@@ -1915,7 +1939,8 @@ index c9eea9b9..0f205337 100644
 +	as_msg_field* f = as_msg_field_get(m, AS_MSG_FIELD_TYPE_XDR_VOID_TIME);
 +	uint32_t f_sz = f != NULL ? as_msg_field_get_value_sz(f) : 0;
 +	bool has_vt = f_sz == sizeof(uint32_t) ||
-+			f_sz == sizeof(uint32_t) + sizeof(uint64_t);
++			f_sz == sizeof(uint32_t) + sizeof(uint64_t) ||
++			f_sz == sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint8_t);
 +	uint64_t in_lut = has_vt && f_sz != sizeof(uint32_t) ?
 +			cf_swap_from_be64(*(uint64_t*)(f->data + sizeof(uint32_t))) : 0;
 +
@@ -2052,6 +2077,12 @@ index c9eea9b9..0f205337 100644
 +		return true; // local writes always win (HLC LUT)
 +	}
 +
++	// Only the changed bins came - the rest of the record is not here.
++	if (g_xdr_wctx.delta && g_xdr_wctx.absent) {
++		*result = AS_ERR_NOT_FOUND;
++		return false;
++	}
++
 +	if (op->op != AS_MSG_OP_WRITE || op->has_lut == 0) {
 +		return true;
 +	}
@@ -2151,7 +2182,7 @@ index c9eea9b9..0f205337 100644
  	rd->n_bins = 0;
  }
  
-@@ -239,6 +524,10 @@ delete_all_bins(as_storage_rd* rd)
+@@ -239,6 +546,10 @@ delete_all_bins(as_storage_rd* rd)
  void
  write_delete_record(as_record* r, as_index_tree* tree)
  {

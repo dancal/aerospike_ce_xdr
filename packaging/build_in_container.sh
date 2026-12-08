@@ -182,6 +182,10 @@ EOF
   cat > "$D/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# The (dynamic) service user is in this group: TLS keys root:aerospike-ce-xdr 0640.
+if [ "$1" = configure ] && ! getent group aerospike-ce-xdr >/dev/null; then
+  groupadd -r aerospike-ce-xdr || addgroup --system aerospike-ce-xdr
+fi
 if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
   systemctl --system daemon-reload >/dev/null 2>&1 || true
   # Upgrade: restart a running daemon onto the new binary.
@@ -279,6 +283,7 @@ Name: aerospike-ce-xdr
 Version: $SERVER_VERSION
 Release: $REVISION.$DIST
 Summary: Aerospike CE XDR - bidirectional cross-datacenter replication daemon
+Requires(pre): /usr/sbin/groupadd
 License: AGPL-3.0-only
 URL: $URL
 Recommends: aerospike-ce-xdr-server = %{version}-%{release}
@@ -293,6 +298,10 @@ Exposes Prometheus metrics on :9146/metrics.
 
 %install
 cp -a $D/. %{buildroot}/
+
+%pre
+# The (dynamic) service user is in this group: TLS keys root:aerospike-ce-xdr 0640.
+getent group aerospike-ce-xdr > /dev/null || /usr/sbin/groupadd -r aerospike-ce-xdr
 
 %post
 /bin/systemctl --system daemon-reload &> /dev/null || :

@@ -59,6 +59,19 @@ groups:
         annotations:
           summary: "{{ $labels.dc }} node {{ $labels.node }}: {{ $value }} taken-over partitions not shipped to {{ $labels.peer }}"
 
+      - alert: CeXdrPeerLinkInsecure
+        expr: aerospike_ce_xdr_peer_connected == 1 and aerospike_ce_xdr_peer_link_tls == 0
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.dc }} -> {{ $labels.peer }} runs without TLS (set peer-key for WAN links)"
+
+      - alert: CeXdrConnectionsRejected
+        expr: increase(aerospike_ce_xdr_inbound_rejected_total[10m]) > 5
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.dc }} node {{ $labels.node }} refused {{ $value }} peer connections ({{ $labels.reason }}) - misconfigured peer or probing"
+
       - alert: CeXdrRecordsRejected
         expr: increase(aerospike_ce_xdr_peer_rejected_total[10m]) > 0
         labels: { severity: warning }

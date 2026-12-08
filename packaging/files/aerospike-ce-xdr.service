@@ -13,6 +13,8 @@ RestartSec=2
 LimitNOFILE=100000
 # Stateless on disk - progress lives in the namespace's _ce_xdr set.
 DynamicUser=yes
+# TLS keys: chown root:aerospike-ce-xdr, chmod 640 (group made by the package).
+SupplementaryGroups=aerospike-ce-xdr
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

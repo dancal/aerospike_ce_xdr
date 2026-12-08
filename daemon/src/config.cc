@@ -1,7 +1,14 @@
 #include "config.h"
 
+#include <cctype>
+#include <cstring>
 #include <fstream>
 #include <sstream>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace cexdr {
 
@@ -17,6 +24,158 @@ to_u64(const std::string& v, uint64_t& out)
 
 	out = x;
 	return true;
+}
+
+// Key file: 64 hex digits (32 bytes), whitespace ignored, '#' comments.
+static bool
+read_key_file(const std::string& path, std::string& key, std::string& err)
+{
+	std::ifstream in(path);
+
+	if (! in) {
+		err = "cannot read key file " + path;
+		return false;
+	}
+
+	std::string hexs;
+	std::string line;
+
+	while (std::getline(in, line)) {
+		size_t h = line.find('#');
+
+		if (h != std::string::npos) {
+			line.resize(h);
+		}
+
+		for (char c : line) {
+			if (! isspace((unsigned char)c)) {
+				hexs += c;
+			}
+		}
+	}
+
+	if (hexs.size() != 64) {
+		err = "key file " + path + " must hold 64 hex digits (32 bytes - aerospike-ce-xdr --gen-key)";
+		return false;
+	}
+
+	key.clear();
+
+	for (size_t i = 0; i < hexs.size(); i += 2) {
+		char* end = nullptr;
+		std::string b = hexs.substr(i, 2);
+		long v = strtol(b.c_str(), &end, 16);
+
+		if (*end != '\0') {
+			err = "key file " + path + " is not hex";
+			return false;
+		}
+
+		key.push_back((char)v);
+	}
+
+	struct stat st;
+
+	if (stat(path.c_str(), &st) == 0 && (st.st_mode & S_IROTH) != 0) {
+		LOG_W("key file %s is world-readable - chmod 640", path.c_str());
+	}
+
+	return true;
+}
+
+static bool
+parse_cidr(const std::string& v, Config::Cidr& c)
+{
+	std::string a = v;
+	int bits = -1;
+	size_t slash = v.find('/');
+
+	if (slash != std::string::npos) {
+		a = v.substr(0, slash);
+
+		uint64_t b = 0;
+
+		if (! to_u64(v.substr(slash + 1), b)) {
+			return false;
+		}
+
+		bits = (int)b;
+	}
+
+	if (inet_pton(AF_INET, a.c_str(), c.addr) == 1) {
+		c.fam = 4;
+		c.bits = bits < 0 ? 32 : bits;
+		return c.bits <= 32;
+	}
+
+	if (inet_pton(AF_INET6, a.c_str(), c.addr) == 1) {
+		c.fam = 6;
+		c.bits = bits < 0 ? 128 : bits;
+		return c.bits <= 128;
+	}
+
+	return false;
+}
+
+static bool
+prefix_match(const uint8_t* a, const uint8_t* b, int bits)
+{
+	int full = bits / 8;
+
+	for (int i = 0; i < full; i++) {
+		if (a[i] != b[i]) {
+			return false;
+		}
+	}
+
+	int rem = bits % 8;
+
+	if (rem == 0) {
+		return true;
+	}
+
+	uint8_t mask = (uint8_t)(0xff << (8 - rem));
+
+	return (a[full] & mask) == (b[full] & mask);
+}
+
+bool
+Config::allowed(const sockaddr* sa) const
+{
+	if (peer_allow.empty()) {
+		return true;
+	}
+
+	uint8_t a[16];
+	uint8_t fam;
+
+	if (sa->sa_family == AF_INET) {
+		memcpy(a, &((const sockaddr_in*)sa)->sin_addr, 4);
+		fam = 4;
+	}
+	else if (sa->sa_family == AF_INET6) {
+		const in6_addr& a6 = ((const sockaddr_in6*)sa)->sin6_addr;
+
+		if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+			memcpy(a, a6.s6_addr + 12, 4);
+			fam = 4;
+		}
+		else {
+			memcpy(a, a6.s6_addr, 16);
+			fam = 6;
+		}
+	}
+	else {
+		return false;
+	}
+
+	for (const auto& c : peer_allow) {
+		if (c.fam == fam && prefix_match(a, c.addr, c.bits)) {
+			return true;
+		}
+	}
+
+	return false;
 }
 
 bool
@@ -189,6 +348,101 @@ load_config(const std::string& path, Config& cfg, std::string& err)
 		else if (key == "max-inflight-batches" && num(n) && n >= 1 && n <= 1024) {
 			cfg.max_inflight_batches = (uint32_t)n;
 		}
+		else if (key == "peer-key" && args.size() >= 2) {
+			// peer-key <dc> <key-file> [<key-file> ...]
+			auto& keys = cfg.peer_keys[args[0]];
+
+			for (size_t i = 1; i < args.size(); i++) {
+				std::string k;
+				std::string why;
+
+				if (! read_key_file(args[i], k, why)) {
+					return bad(why.c_str());
+				}
+
+				keys.push_back(k);
+			}
+		}
+		else if (key == "tls-cert" && args.size() == 1) {
+			cfg.tls_cert = args[0];
+		}
+		else if (key == "tls-key" && args.size() == 1) {
+			cfg.tls_key = args[0];
+		}
+		else if (key == "tls-ca" && args.size() == 1) {
+			cfg.tls_ca = args[0];
+		}
+		else if (key == "tls-min-version" && args.size() == 1) {
+			if (args[0] != "1.2" && args[0] != "1.3") {
+				return bad("expected 1.2 or 1.3");
+			}
+
+			cfg.tls_min_version = args[0];
+		}
+		else if (key == "tls-name" && args.size() == 2) {
+			// tls-name <dc> <name in that DC's certificate>
+			cfg.tls_names[args[0]] = args[1];
+		}
+		else if (key == "peer-allow" && ! args.empty()) {
+			// peer-allow <cidr>[,<cidr>...] [<cidr> ...]
+			for (const auto& list : args) {
+				size_t at = 0;
+
+				while (at <= list.size()) {
+					size_t comma = list.find(',', at);
+					std::string one = list.substr(at, comma == std::string::npos ?
+							std::string::npos : comma - at);
+
+					if (! one.empty()) {
+						Config::Cidr c;
+
+						if (! parse_cidr(one, c)) {
+							return bad("expected <addr>[/<bits>]");
+						}
+
+						cfg.peer_allow.push_back(c);
+					}
+
+					if (comma == std::string::npos) {
+						break;
+					}
+
+					at = comma + 1;
+				}
+			}
+		}
+		else if (key == "admin-listen" && args.size() == 1) {
+			if (args[0] == "off") {
+				cfg.admin_host.clear();
+			}
+			else if (! parse_host_port(args[0], cfg.admin_host, cfg.admin_port)) {
+				return bad("expected host:port or off");
+			}
+		}
+		else if (key == "compression" && args.size() == 1 &&
+				(args[0] == "zstd" || args[0] == "off")) {
+			cfg.compression = args[0] == "zstd";
+		}
+		else if (key == "compression-level" && num(n) && n >= 1 && n <= 19) {
+			cfg.compression_level = (int)n;
+		}
+		else if (key == "peer-streams" && num(n) && n >= 1 && n <= 64) {
+			cfg.peer_streams = (uint32_t)n;
+		}
+		else if (key == "tcp-buffer-bytes" && num(n) && n <= (1u << 30)) {
+			cfg.tcp_buffer_bytes = (int)n;
+		}
+		else if (key == "tcp-congestion" && args.size() == 1) {
+			cfg.tcp_congestion = args[0] == "default" ? "" : args[0];
+		}
+		else if (key == "delta-ship" && args.size() == 1 &&
+				(args[0] == "true" || args[0] == "false")) {
+			cfg.delta_ship = args[0] == "true";
+		}
+		else if (key == "apply-direct" && args.size() == 1 &&
+				(args[0] == "true" || args[0] == "false")) {
+			cfg.apply_direct = args[0] == "true";
+		}
 		else if (key == "log-level" && args.size() == 1) {
 			const std::string& v = args[0];
 
@@ -218,6 +472,53 @@ load_config(const std::string& path, Config& cfg, std::string& err)
 			err = "peer name equals dc-name";
 			return false;
 		}
+	}
+
+	int tls_set = (cfg.tls_cert.empty() ? 0 : 1) + (cfg.tls_key.empty() ? 0 : 1) +
+			(cfg.tls_ca.empty() ? 0 : 1);
+
+	if (tls_set != 0 && tls_set != 3) {
+		err = "tls-cert, tls-key and tls-ca go together";
+		return false;
+	}
+
+	if (tls_set == 3) {
+		for (const std::string* f : { &cfg.tls_cert, &cfg.tls_key, &cfg.tls_ca }) {
+			if (access(f->c_str(), R_OK) != 0) {
+				err = "cannot read " + *f;
+				return false;
+			}
+		}
+	}
+
+	for (const auto& kv : cfg.peer_keys) {
+		bool known = false;
+
+		for (const auto& p : cfg.peers) {
+			known |= p.name == kv.first;
+		}
+
+		if (! known) {
+			err = "peer-key for " + kv.first + ", which is not a peer";
+			return false;
+		}
+	}
+
+	// Encrypted links are all-or-nothing: every peer needs a key or a
+	// certificate once either is configured.
+	if (cfg.tls_on() && cfg.tls_cert.empty()) {
+		for (const auto& p : cfg.peers) {
+			if (cfg.keys_for(p.name) == nullptr) {
+				err = "peer " + p.name + " has no peer-key (and no tls-cert is configured)";
+				return false;
+			}
+		}
+	}
+
+	if (! cfg.admin_host.empty() && cfg.admin_port == cfg.listen_port &&
+			(cfg.admin_host == cfg.listen_host || cfg.listen_host == "0.0.0.0")) {
+		err = "admin-listen must differ from listen";
+		return false;
 	}
 
 	return true;
