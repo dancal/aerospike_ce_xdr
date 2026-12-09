@@ -28,9 +28,9 @@
  asd = aerospike-ce-xdr-server (patched CE)   ce-xdr = aerospike-ce-xdr daemon
 ```
 
-**Design documents** (in Korean):
+**Design documents**:
 - [docs/DESIGN.md](docs/DESIGN.md): the design as built - architecture, data model, merge rules, protocol, clusters, failure handling, distribution.
-- [reports/](reports/): the study of EE XDR and the original plan. Part D lists what changed against the plan.
+- [reports/](reports/): the study of EE XDR and the original plan (in Korean). Part D lists what changed against the plan.
 
 ## 1. Directories
 
@@ -60,7 +60,7 @@
 | `docker/nettools.Dockerfile` | iptables/tc image for fault injection (`aerospike-ce-xdr-nettools`) |
 | `tools/xdr_meta.py` | Dumps a record's per-bin LUT / src / tombstone metadata (debugging) |
 | `tools/bench.py` | Simple throughput / latency measurement |
-| `docs/DESIGN.md` | Design document as built (architecture, data model, protocol, clusters, distribution; Korean) |
+| `docs/DESIGN.md`, `docs/DESIGN.ko.md` | Design document as built (architecture, data model, protocol, clusters, distribution), in English and in Korean |
 | `reports/` | Study of EE XDR and the original development plan (Part D: changes against the plan; Korean) |
 | `VERSION`, `packaging/server.commit` | The pinned CE server version (= the release version) and its upstream commit |
 | `CHANGELOG.md` | Changes per version. The release notes include the version's section |
@@ -138,7 +138,7 @@ After changing code, the server patch, a configuration or the documentation, che
 
 | Stage | What it checks | quick | standard | full |
 |---|---|:-:|:-:|:-:|
-| `static` | `VERSION`, `CHANGELOG.md` and `patches/ce-xdr.patch` (= the diff of the server tree, applies to a clean CE source) agree; scripts and compose files parse; **every daemon directive is in both READMEs and in the packaged sample configuration**; the two READMEs have the same structure; the tests collect | ● | ● | ● |
+| `static` | `VERSION`, `CHANGELOG.md` and `patches/ce-xdr.patch` (= the diff of the server tree, applies to a clean CE source) agree; scripts and compose files parse; **every daemon directive is in both READMEs and in the packaged sample configuration**; the English and Korean documents (README, DESIGN) have the same structure; the tests collect | ● | ● | ● |
 | `unit` | The daemon builds without warnings (`-Werror`); 3 unit tests (transport, configuration parser with 159 checks, codec fuzzer with 2 seeds) under ASan/UBSan/LSan; **every line of the packaged sample configuration and every bed configuration really loads** (`--check-config`) | ● | ● | ● |
 | `build` | Server, daemon and test images are built from this tree; the images report `VERSION`; the server tree that was built equals the patch file | ● | ● | ● |
 | `limits` | **A cluster beyond the CE limits**: 9 servers with 9 mesh seeds, 3 namespaces and 4 TiB per node (sparse files, RF 2 → 1 TiB of unique data) form one cluster and all three namespaces take reads and writes. As a control, stock CE refuses the same configuration for the seeds, for the namespaces and for the storage, each alone, and starts when all three are within its limits (when the stock CE image exists; always in `full`). In `full` also **the way out of a stock CE cluster of 8**: a ninth node is refused and the eight are left alone, the eight are replaced by this server one at a time, then nodes nine and ten join - every record is there at each step | ● | ● | ● |

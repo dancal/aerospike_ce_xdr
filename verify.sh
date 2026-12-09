@@ -11,8 +11,8 @@
 #
 # Stages:
 #   static        VERSION / CHANGELOG / patch consistency, scripts and compose files
-#                 parse, every daemon directive is documented, README.md and
-#                 README.ko.md have the same structure, tests collect
+#                 parse, every daemon directive is documented, the English and
+#                 Korean documents have the same structure, tests collect
 #   unit          daemon builds without warnings; unit tests and codec fuzzer under
 #                 ASan/UBSan (daemon/tests); every sample / bed configuration loads
 #   build         server (patch applied), daemon and test images from this tree
@@ -197,10 +197,10 @@ daemons_exit_clean() {
 
 chaos_seeds() { grep -ho "chaos round [0-9/]*: seed [0-9]*" "$1" | awk '{print $5}' | tr '\n' ' '; }
 
-# What a README has in every language: its headings (level and number) and, per
+# What a document has in every language: its headings (level and number) and, per
 # section, how many code fence lines, table rows and list items there are. A
-# section, a table row or a step added to one README and not to the other shows.
-readme_shape() {
+# section, a table row or a step added to one language and not to the other shows.
+doc_shape() {
   awk '
     function flush() { print "  " fences + 0 " code fence lines, " rows + 0 " table rows, " items + 0 " list items"; fences = rows = items = 0 }
     /^[[:space:]]*```/ { fence = !fence; fences++; next }
@@ -210,7 +210,24 @@ readme_shape() {
     /^[[:space:]]*(- |[0-9]+\. )/ { items++ }
     END { flush() }' "$1"
 }
-readmes_match() { diff <(readme_shape README.md) <(readme_shape README.ko.md); }
+same_shape() { diff <(doc_shape "$1") <(doc_shape "$2"); }
+
+# A table row with another number of cells than the table's first row - usually
+# a "|" that is not escaped inside a code span - is rendered cut off.
+tables_ok() {
+  awk '
+    FNR == 1 { fence = 0; cells = 0 }
+    /^[[:space:]]*```/ { fence = !fence; cells = 0; next }
+    fence { next }
+    /^[[:space:]]*\|/ {
+      line = $0; gsub(/\\\|/, "", line); n = gsub(/\|/, "", line)
+      if (!cells) cells = n
+      else if (n != cells) { print FILENAME ":" FNR ": " n - 1 " cells in a table of " cells - 1; bad = 1 }
+      next
+    }
+    { cells = 0 }
+    END { exit bad }' "$@"
+}
 
 # -- stages ------------------------------------------------------------------------
 
@@ -249,8 +266,13 @@ stage_static() {
       grep -qE -- "^#?$k( |\$)" packaging/files/aerospike-ce-xdr.conf || { echo "packaging/files/aerospike-ce-xdr.conf lacks $k"; bad=1; }
     done
     exit $bad'
-  ck "README.md and README.ko.md name this version" bash -c "grep -q -- '$RELEASE' README.md && grep -q -- '$RELEASE' README.ko.md"
-  ck "README.md (English) and README.ko.md (Korean) have the same structure" readmes_match
+  ck "README and docs/DESIGN name this version, in English and in Korean" bash -c "
+    for f in README.md README.ko.md docs/DESIGN.md docs/DESIGN.ko.md; do
+      grep -q -- '$RELEASE' \$f || { echo \"\$f does not name $RELEASE\"; exit 1; }
+    done"
+  ck "README.md (English) and README.ko.md (Korean) have the same structure" same_shape README.md README.ko.md
+  ck "docs/DESIGN.md (English) and docs/DESIGN.ko.md (Korean) have the same structure" same_shape docs/DESIGN.md docs/DESIGN.ko.md
+  ck "tables in the documents are well-formed" tables_ok README.md README.ko.md docs/DESIGN.md docs/DESIGN.ko.md CHANGELOG.md
   if docker image inspect aerospike-ce-xdr-tests:latest >/dev/null 2>&1; then
     ck "tests and tools parse, the suite collects" docker run --rm --name "aerospike-ce-xdr-verify-collect-$$" \
       -u "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$ROOT:/repo:ro" -w /repo/tests aerospike-ce-xdr-tests:latest \

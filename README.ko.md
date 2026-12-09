@@ -29,7 +29,7 @@ Aerospike Community Edition(8.1.2.5)에 **양방향(active-active) XDR**을 붙�
 ```
 
 **설계 문서**:
-- [docs/DESIGN.md](docs/DESIGN.md): 구현된 설계. 구성도, 데이터 모델, 병합 규칙, 프로토콜, 클러스터, 장애 처리, 배포를 다룬다.
+- [docs/DESIGN.ko.md](docs/DESIGN.ko.md): 구현된 설계. 구성도, 데이터 모델, 병합 규칙, 프로토콜, 클러스터, 장애 처리, 배포를 다룬다.
 - [reports/](reports/): EE XDR 조사와 원래 계획. Part D에 계획 대비 변경을 정리했다.
 
 ## 1. 디렉터리
@@ -60,7 +60,7 @@ Aerospike Community Edition(8.1.2.5)에 **양방향(active-active) XDR**을 붙�
 | `docker/nettools.Dockerfile` | 장애 주입용 iptables/tc 이미지(`aerospike-ce-xdr-nettools`) |
 | `tools/xdr_meta.py` | 레코드의 bin별 LUT/src/tombstone 메타 덤프(디버깅) |
 | `tools/bench.py` | 간이 처리량/지연 측정 |
-| `docs/DESIGN.md` | 구현 기준 설계서(구성도·데이터 모델·프로토콜·클러스터·배포) |
+| `docs/DESIGN.md`, `docs/DESIGN.ko.md` | 구현 기준 설계서(구성도·데이터 모델·프로토콜·클러스터·배포), 영문과 한글 |
 | `reports/` | EE XDR 조사 보고서와 원래 개발 계획(Part D: 계획 대비 변경) |
 | `VERSION`, `packaging/server.commit` | 고정한 CE 서버 버전(= 릴리스 버전)과 그 upstream 커밋 |
 | `CHANGELOG.md` | 버전별 변경 내역(영문). 릴리스 노트에 해당 버전 항목이 들어간다 |
@@ -138,7 +138,7 @@ docker compose down            # 정리 (볼륨을 쓰지 않으므로 데이터
 
 | 단계 | 확인하는 것 | quick | standard | full |
 |---|---|:-:|:-:|:-:|
-| `static` | `VERSION`·`CHANGELOG.md`·`patches/ce-xdr.patch`(= 서버 트리의 diff, 깨끗한 CE 소스에 적용됨)의 일치, 스크립트·compose 파일 문법, **데몬 설정 키가 모두 두 README(영문·한글)와 패키지 설정 예시에 있는지**, 두 README의 구조가 같은지, 테스트 수집 | ● | ● | ● |
+| `static` | `VERSION`·`CHANGELOG.md`·`patches/ce-xdr.patch`(= 서버 트리의 diff, 깨끗한 CE 소스에 적용됨)의 일치, 스크립트·compose 파일 문법, **데몬 설정 키가 모두 두 README(영문·한글)와 패키지 설정 예시에 있는지**, 영문·한글 문서(README, DESIGN)의 구조가 같은지, 테스트 수집 | ● | ● | ● |
 | `unit` | 데몬이 경고 없이 빌드되는지(`-Werror`), 단위 테스트 3개(전송 계층, 설정 파서 159개 검사, 코덱 퍼저 2개 시드)를 ASan/UBSan/LSan으로, **패키지 설정 예시의 모든 줄과 베드 설정이 실제로 로드되는지**(`--check-config`) | ● | ● | ● |
 | `build` | 이 트리로 서버·데몬·테스트 이미지를 만들고, 이미지가 `VERSION`을 보고하는지, 빌드한 서버 트리가 패치 파일과 같은지 | ● | ● | ● |
 | `limits` | **CE 제한을 넘는 구성**: 서버 9대가 mesh seed 9개, namespace 3개, 노드당 4 TiB(희소 파일, RF 2 → unique data 1 TiB)로 한 클러스터를 이루고 세 namespace 모두 읽고 쓰는지. 대조로 순정 CE가 같은 설정을 seed·namespace·용량 각각 때문에 거부하고, 셋 다 한도 안이면 기동하는지(순정 CE 이미지가 있을 때, `full`에서는 항상). `full`에서는 **순정 CE 8노드 클러스터에서 넘어오는 길**도 본다: 9번째 노드가 거부되고 기존 8대는 그대로인지, 8대를 한 대씩 이 서버로 바꾼 뒤 9·10번째 노드가 들어오는지, 단계마다 레코드가 모두 있는지 | ● | ● | ● |
@@ -179,7 +179,7 @@ docker compose $B --profile monitoring up -d --wait && docker compose $B --profi
 
 ## 3. 동작 원리
 
-자세한 내용은 [docs/DESIGN.md](docs/DESIGN.md)에 있다. 요약은 다음과 같다.
+자세한 내용은 [docs/DESIGN.ko.md](docs/DESIGN.ko.md)에 있다. 요약은 다음과 같다.
 
 - **버전과 병합**:
   - 전역 버전은 bin마다 붙는 **(LUT, src-id)**이고, LUT는 HLC(`max(now, 이전 lut + 1)`)다.

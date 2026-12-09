@@ -2,7 +2,7 @@
 
 > **문서 상태 (2026-12-07 갱신)**
 > - Part A~C는 구현 **전**에 쓴 조사와 개발 계획이다. 당시 이름과 가정이 그대로 남아 있다. 예를 들어 데몬은 `asxdrd`, 예약 set은 `_asxdr`로 적혀 있다.
-> - 실제 구현 이름은 `aerospike-ce-xdr`와 `_ce_xdr`이다. 구현된 설계는 [`docs/DESIGN.md`](../docs/DESIGN.md)가 기준이다.
+> - 실제 구현 이름은 `aerospike-ce-xdr`와 `_ce_xdr`이다. 구현된 설계는 [`docs/DESIGN.ko.md`](../docs/DESIGN.ko.md)가 기준이다.
 > - 계획과 구현이 달라진 점은 **Part D**에 정리했다.
 
 Aerospike EE XDR(5.0 이후)은 생각보다 단순한 세 가지 장치로 이루어져 있다. 첫째, 쓰기마다 **(DC × namespace × partition) 인메모리 큐에 digest+LUT(엔트리당 25바이트)만** 넣는다. 둘째, **partition별 LST(Last Ship Time) 워터마크**를 SMD에 영속화하고 "LUT > LST인 레코드는 ship 후보"라는 불변식으로 큐 overflow, 재기동, rewind를 모두 **primary index 스캔(recovery)**으로 흡수한다. 셋째, 레코드를 **ship 시점에 로컬에서 다시 읽어** 원격 master에 일반 client write 모양(`AS_MSG_INFO1_XDR` 비트 + LUT 필드 14 + op별 `has_lut` 8바이트)으로 보낸다 ([Lifecycle](https://aerospike.com/docs/database/manage/xdr/lifecycle/), [Architecture](https://aerospike.com/docs/database/learn/architecture/xdr/)). 양방향 충돌은 5.4 이후의 bin convergence가 처리한다. 이것은 **(bin LUT ms, src-id) 사전식 LWW**이며, 삭제 수렴은 **durable delete가 남기는 bin cemetery**에서만 보장된다. 공식 문서도 bin convergence가 "최종 상태 수렴만 보장하고 중간 업데이트는 잃을 수 있다"고 명시한다 ([Convergence](https://aerospike.com/docs/database/manage/xdr/convergence), [Architecture](https://aerospike.com/docs/database/learn/architecture/xdr/)). CE 8.1.2.5 소스(`36bd2daa`)에는 이 기능의 **골격이 거의 모두 남아 있다.** 훅 호출부, bin LUT/src-id 필드, flat 포맷 플래그, tombstone을 인지하는 공용 코드가 있고, 비어 있는 것은 `*_ce.c` 스텁 구현과 shipping 엔진뿐이다. 따라서 권고 경로는 다음과 같다. 서버에는 (1) bin 메타데이터 영속화와 병합 규칙, (2) 모든 삭제를 record tombstone(cemetery)으로 바꾸는 경로와 tomb raider, (3) partition별 변경 ring과 pull API, (4) 메타데이터 포함 read/scan 응답을 패치한다. shipping, LST, recovery, WAN 전송, TLS, 압축은 노드별 사이드카 데몬 `asxdrd`에 둔다. 이전 설계 초안과 비교해 EE 분석으로 바뀐 점은 네 가지다. 삭제 훅은 `drop_master`에 새로 두지 않고 기존 `convert_to_write` 훅으로 삭제를 write로 바꿔 처리한다. tombstone GC 조건에는 "내가 보낸 것"뿐 아니라 "**상대 DC가 나에게 보낼 것**의 워터마크"까지 넣어야 한다. 변경 ring은 prole에서도 유지해야 한다. LST 저장소는 CE의 namespace 2개 제한(`AS_NAMESPACE_SZ 2`)을 감안해 별도 namespace가 아니라 예약 set에 두는 편이 낫다. generation을 DC 간에 같게 만들 수 없다는 이전 결론은 EE도 같다. EE도 generation은 DC마다 독립이고 XDR write가 목적지에서 generation을 로컬로 증가시킨다 ([Forum](https://discuss.aerospike.com/t/how-generation-field-gets-updated-when-xdr-is-replicating-the-record/6837)).
@@ -358,7 +358,7 @@ EE에서 generation은 **DC마다 독립**이다. XDR write와 로컬 write가 �
 - 쓰기 중에 장애를 무작위로 넣고 오라클로 판정하는 혼돈 테스트, 이전 릴리스에서의 롤링 업그레이드, 데이터 파일 호환 시나리오를 통과했다. 이 검증은 `./verify.sh full` 하나로 다시 돌릴 수 있다(README 2.1절).
 - ubuntu22.04/24.04, debian12, el9 패키지를 만들었다.
 
-설계 세부는 [`docs/DESIGN.md`](../docs/DESIGN.md)에 있다.
+설계 세부는 [`docs/DESIGN.ko.md`](../docs/DESIGN.ko.md)에 있다.
 
 ### D1. C9 결정의 최종값
 
