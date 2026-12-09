@@ -110,6 +110,7 @@ install -pm 755 "$DAEMON" "$D/usr/bin/aerospike-ce-xdr"
 install -pm 644 "$FILES/aerospike-ce-xdr.conf" "$D/etc/aerospike-ce-xdr/aerospike-ce-xdr.conf"
 install -pm 644 "$FILES/aerospike-ce-xdr.service" "$D/usr/lib/systemd/system/aerospike-ce-xdr.service"
 install -pm 644 /repo/README.md "$D/usr/share/doc/aerospike-ce-xdr/README.md"
+install -pm 644 /repo/README.ko.md "$D/usr/share/doc/aerospike-ce-xdr/README.ko.md"
 install -pm 644 /repo/monitoring/alerts.yml /repo/monitoring/prometheus.yml \
   /repo/monitoring/grafana-dashboard.json "$D/usr/share/doc/aerospike-ce-xdr/monitoring/"
 

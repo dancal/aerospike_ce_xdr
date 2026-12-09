@@ -17,6 +17,7 @@ from conftest import ALL_DAEMONS, NS, daemon_stats
 EXPECT_VERSION = os.environ.get("EXPECT_VERSION", "")
 REPO = "/repo"
 PREFIX = "aerospike_ce_xdr_"
+READMES = ("README.md", "README.ko.md")   # English, Korean - kept in step (verify.sh static)
 
 
 def _info(client, cmd):
@@ -62,11 +63,12 @@ def test_metrics_match_readme_alerts_and_dashboard():
     assert all(n.startswith(PREFIX) for n in fams), sorted(fams)
     assert all(_families(h).keys() == fams.keys() for h in ALL_DAEMONS[1:])
 
-    # Every metric a daemon exposes is described in the README ...
-    readme = open(f"{REPO}/README.md", encoding="utf-8").read()
-    undocumented = sorted(n for n in fams
-                          if not re.search(r"`" + re.escape(n[len(PREFIX):]) + r"[`{]", readme))
-    assert not undocumented, f"metrics missing from README.md: {undocumented}"
+    # Every metric a daemon exposes is described in the README, in both languages ...
+    for name in READMES:
+        readme = open(f"{REPO}/{name}", encoding="utf-8").read()
+        undocumented = sorted(n for n in fams
+                              if not re.search(r"`" + re.escape(n[len(PREFIX):]) + r"[`{]", readme))
+        assert not undocumented, f"metrics missing from {name}: {undocumented}"
 
     # ... and everything the alert rules and the dashboard ask for exists.
     for path in ("monitoring/alerts.yml", "monitoring/grafana-dashboard.json"):
@@ -81,7 +83,8 @@ def test_metrics_match_readme_alerts_and_dashboard():
 @pytest.mark.skipif(not os.path.exists(f"{REPO}/README.md"), reason="repository not mounted at /repo")
 def test_alert_rules_are_all_listed_in_the_readme():
     rules = re.findall(r"^\s*- alert:\s*(\S+)", open(f"{REPO}/monitoring/alerts.yml").read(), re.M)
-    readme = open(f"{REPO}/README.md", encoding="utf-8").read()
     assert len(rules) >= 10
-    missing = [r for r in rules if r not in readme]
-    assert not missing, f"alert rules missing from README.md: {missing}"
+    for name in READMES:
+        readme = open(f"{REPO}/{name}", encoding="utf-8").read()
+        missing = [r for r in rules if r not in readme]
+        assert not missing, f"alert rules missing from {name}: {missing}"

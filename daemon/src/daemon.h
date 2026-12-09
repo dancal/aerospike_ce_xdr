@@ -4,7 +4,7 @@
 // One daemon runs beside every node of a cluster. Each ships the changes its
 // own node made as (acting) master; the shared _ce_xdr records hold every
 // node's progress, from which the cluster-wide recovery and safe points are
-// derived (see README "클러스터").
+// derived (see README 3.2).
 #pragma once
 
 #include <array>

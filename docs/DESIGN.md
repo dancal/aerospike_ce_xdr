@@ -242,7 +242,7 @@ LWW이므로 **같은 bin에 대한 진짜 동시 쓰기**, 카운터, CDT 동�
 | `HELLO_ACK` | u8 src-id, str16 dc-name, u64 **클러스터 epoch**, u64 node-id, u8 수락한 features. 보내는 쪽은 src-id가 0이거나 자기와 같거나, dc-name이 기대한 peer가 아니면 끊는다. 이 프레임 다음부터 압축한다. |
 | `BATCH` | uv batch-id, uv 레코드 수, uv base-lut, 레코드[] |
 | `BATCH_ACK` | uv batch-id, uv applied, uv lost, uv skipped, uv failed, uv n, **need-full digest[20] × n** |
-| `HEARTBEAT` / `HB_ACK` | 보내는 노드의 LST, 보내는 **클러스터**의 LST / 클러스터 epoch. 첫 스트림에서, 배치가 하나도 날아가는 중이 아닐 때만 보낸다. |
+| `HEARTBEAT` / `HB_ACK` | 보내는 노드의 LST, 보내는 **클러스터**의 LST / 클러스터 epoch. 모든 스트림에서, 배치가 하나도 날아가는 중이 아닐 때만 보낸다(받는 쪽은 조용한 스트림을 `peer-timeout-ms` 뒤에 끊는다). epoch은 첫 스트림의 응답에서 읽는다. |
 | `STATS` / `PAUSE` | 관리 포트 전용(TLS를 끈 경우만 peer 포트에서도, HELLO 전에 한해). |
 
 레코드(uv = unsigned LEB128, sv = zigzag varint):

@@ -11,7 +11,8 @@
 #
 # Stages:
 #   static        VERSION / CHANGELOG / patch consistency, scripts and compose files
-#                 parse, every daemon directive is documented, tests collect
+#                 parse, every daemon directive is documented, README.md and
+#                 README.ko.md have the same structure, tests collect
 #   unit          daemon builds without warnings; unit tests and codec fuzzer under
 #                 ASan/UBSan (daemon/tests); every sample / bed configuration loads
 #   build         server (patch applied), daemon and test images from this tree
@@ -67,7 +68,7 @@ while [[ $# -gt 0 ]]; do
     --keep) KEEP=1 ;;
     --fail-fast) FAIL_FAST=1 ;;
     --list) for l in quick standard full soak; do eval "echo \"$l: \${L_$l[*]}\""; done; exit 0 ;;
-    -h|--help) sed -n '2,48p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) if [[ " ${ALL_STAGES[*]} " == *" $1 "* ]]; then STAGES+=("$1"); else echo "unknown stage or option: $1 (--help)" >&2; exit 2; fi ;;
   esac
   shift
@@ -196,6 +197,21 @@ daemons_exit_clean() {
 
 chaos_seeds() { grep -ho "chaos round [0-9/]*: seed [0-9]*" "$1" | awk '{print $5}' | tr '\n' ' '; }
 
+# What a README has in every language: its headings (level and number) and, per
+# section, how many code fence lines, table rows and list items there are. A
+# section, a table row or a step added to one README and not to the other shows.
+readme_shape() {
+  awk '
+    function flush() { print "  " fences + 0 " code fence lines, " rows + 0 " table rows, " items + 0 " list items"; fences = rows = items = 0 }
+    /^[[:space:]]*```/ { fence = !fence; fences++; next }
+    fence { next }
+    /^#+ / { flush(); print $1, ($2 ~ /^[0-9.]+$/ ? $2 : "-"); next }
+    /^[[:space:]]*\|/ { rows++; next }
+    /^[[:space:]]*(- |[0-9]+\. )/ { items++ }
+    END { flush() }' "$1"
+}
+readmes_match() { diff <(readme_shape README.md) <(readme_shape README.ko.md); }
+
 # -- stages ------------------------------------------------------------------------
 
 stage_static() {
@@ -224,14 +240,17 @@ stage_static() {
   else
     echo "  skip  pristine CE $SERVER_VERSION not fetched yet (the packages / upgrade stages do it)"
   fi
-  ck "every daemon directive is in README.md and the packaged configuration" bash -c '
+  ck "every daemon directive is in README.md, README.ko.md and the packaged configuration" bash -c '
     bad=0
     for k in $(grep -o "key == \"[a-z-]*\"" daemon/src/config.cc | cut -d\" -f2 | sort -u); do
-      grep -q -- "\`$k\`" README.md || { echo "README.md does not describe $k"; bad=1; }
+      for r in README.md README.ko.md; do
+        grep -q -- "\`$k\`" $r || { echo "$r does not describe $k"; bad=1; }
+      done
       grep -qE -- "^#?$k( |\$)" packaging/files/aerospike-ce-xdr.conf || { echo "packaging/files/aerospike-ce-xdr.conf lacks $k"; bad=1; }
     done
     exit $bad'
-  ck "README.md names this version" grep -q -- "$RELEASE" README.md
+  ck "README.md and README.ko.md name this version" bash -c "grep -q -- '$RELEASE' README.md && grep -q -- '$RELEASE' README.ko.md"
+  ck "README.md (English) and README.ko.md (Korean) have the same structure" readmes_match
   if docker image inspect aerospike-ce-xdr-tests:latest >/dev/null 2>&1; then
     ck "tests and tools parse, the suite collects" docker run --rm --name "aerospike-ce-xdr-verify-collect-$$" \
       -u "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$ROOT:/repo:ro" -w /repo/tests aerospike-ce-xdr-tests:latest \
